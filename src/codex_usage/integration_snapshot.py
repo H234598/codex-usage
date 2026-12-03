@@ -33,7 +33,7 @@ from .source_lock import (
     capture_private_source_directory,
     capture_private_source_file,
 )
-from .state import load_current_usage
+from .state import load_current_usage, model_capability_observations_from_record
 from .usage_limits import SPARK_MODEL
 
 _ACCOUNT_ID_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
@@ -46,7 +46,6 @@ _MAX_LIMITS_PER_ACCOUNT = 32
 _MAX_TRACKER_EVIDENCE_PER_ACCOUNT = 32
 _MAX_TRACKER_SERIES = _MAX_ACCOUNTS * _MAX_TRACKER_EVIDENCE_PER_ACCOUNT
 _MAX_MODEL_POOLS_PER_ACCOUNT = 32
-_MAX_MODEL_CAPABILITY_OBSERVATIONS = 512
 _MAX_AVAILABILITY_SOURCES_PER_POOL = 32
 _FRESHNESS_SECONDS = 900
 _HISTORY_TIMESTAMP_RESOLUTION = timedelta(milliseconds=1)
@@ -478,17 +477,10 @@ def _current_model_observations(
         or usage.fallback_reason is not None
     ):
         return ()
-    entries = payload["model_capability_observations"]
-    if (
-        type(entries) is not list
-        or len(entries) > _MAX_MODEL_CAPABILITY_OBSERVATIONS
-        or any(
-            type(entry) is not dict or entry.get("account_id") != usage.account_id
-            for entry in entries
-        )
-    ):
-        raise IntegrationInvalidSource()
-    return tuple(entries)
+    try:
+        return model_capability_observations_from_record(payload, usage.account_id)
+    except ValueError as exc:
+        raise IntegrationInvalidSource() from exc
 
 
 def _is_transient_current_path(path: Path) -> bool:

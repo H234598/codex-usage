@@ -178,6 +178,8 @@ def fetch_account_usage_app_server(
                 if observation is not None
                 else ()
             ),
+            model_capability_catalog=payload.get("_visible_model_ids"),
+            model_capability_probe=hive_model_probe,
         )
     except (DirectAuthError, AppServerAuthError) as exc:
         return AccountUsage(
@@ -331,7 +333,7 @@ def _read_rate_limits(
 
         def read_account_and_catalog(
             request_id: int, *, refresh_token: bool
-        ) -> tuple[dict[str, Any], tuple[str, ...]]:
+        ) -> dict[str, Any]:
             account_payload = read_account(request_id, refresh_token=refresh_token)
             rate_limits = _request_rate_limits(
                 process,
@@ -340,7 +342,7 @@ def _read_rate_limits(
                 deadline=deadline,
                 stderr_reader=stderr_reader,
             )
-            model_ids = _request_model_ids(
+            model_ids, visible_model_ids = _request_model_catalog(
                 process,
                 reader,
                 request_id=request_id + 2,
@@ -350,17 +352,20 @@ def _read_rate_limits(
             )
             result = _with_model_ids(rate_limits, model_ids)
             result["account"] = account_payload
-            return result, model_ids
+            result["_visible_model_ids"] = (
+                visible_model_ids if rate_limits.get("ordinaryUsageAllowed") is True else ()
+            )
+            return result
 
         try:
-            result, model_ids = read_account_and_catalog(2, refresh_token=refresh)
+            result = read_account_and_catalog(2, refresh_token=refresh)
         except AppServerAuthError:
             if refresh:
                 raise
-            result, model_ids = read_account_and_catalog(4, refresh_token=True)
+            result = read_account_and_catalog(4, refresh_token=True)
         if (
             hive_model_probe is not None
-            and hive_model_probe in model_ids
+            and hive_model_probe in result["_visible_model_ids"]
             and _ordinary_quota_available(result)
         ):
             try:
@@ -411,7 +416,7 @@ def _request_rate_limits(
     return response
 
 
-def _request_model_ids(
+def _request_model_catalog(
     process: subprocess.Popen[bytes],
     reader: _LineReader,
     *,
@@ -419,7 +424,7 @@ def _request_model_ids(
     deadline: float,
     stderr_reader: _StderrReader,
     include_hidden: bool = True,
-) -> tuple[str, ...]:
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
     _send(
         process,
         {
@@ -438,7 +443,7 @@ def _request_model_ids(
     data = response.get("data")
     if not isinstance(data, list) or len(data) > 100:
         raise AppServerProtocolError("app server model list is invalid")
-    model_ids: list[str] = []
+    model_ids: dict[str, bool] = {}
     for item in data:
         if not isinstance(item, dict):
             raise AppServerProtocolError("app server model entry is invalid")
@@ -454,8 +459,10 @@ def _request_model_ids(
             )
         ):
             raise AppServerProtocolError("app server model id is invalid")
-        model_ids.append(model)
-    return tuple(dict.fromkeys(model_ids))
+        hidden = item.get("hidden", include_hidden)
+        visible = hidden is False
+        model_ids[model] = model_ids.get(model, True) and visible
+    return tuple(model_ids), tuple(model for model, visible in model_ids.items() if visible)
 
 
 def _with_model_ids(

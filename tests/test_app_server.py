@@ -1519,15 +1519,16 @@ def test_app_server_model_request_deduplicates_ids_and_uses_model_field(monkeypa
         "_response_for",
         lambda *_args, **_kwargs: {
             "data": [
-                {"id": "fallback", "model": "gpt-a"},
-                {"id": "gpt-b"},
-                {"id": "duplicate", "model": "gpt-a"},
+                {"id": "fallback", "model": "gpt-a", "hidden": False},
+                {"id": "gpt-b", "hidden": False},
+                {"id": "duplicate", "model": "gpt-a", "hidden": True},
+                {"id": "gpt-unknown"},
             ],
         },
     )
     process = object()
 
-    result = app_server_module._request_model_ids(
+    result = app_server_module._request_model_catalog(
         process,
         object(),
         request_id=4,
@@ -1535,7 +1536,7 @@ def test_app_server_model_request_deduplicates_ids_and_uses_model_field(monkeypa
         stderr_reader=object(),
     )
 
-    assert result == ("gpt-a", "gpt-b")
+    assert result == (("gpt-a", "gpt-b", "gpt-unknown"), ("gpt-b",))
     assert sent == [
         (
             process,
@@ -1562,7 +1563,7 @@ def test_app_server_model_request_rejects_invalid_entries(monkeypatch):
     )
 
     with pytest.raises(AppServerProtocolError, match="model id is invalid"):
-        app_server_module._request_model_ids(
+        app_server_module._request_model_catalog(
             object(),
             object(),
             request_id=4,
@@ -1582,7 +1583,7 @@ def test_app_server_model_request_rejects_invalid_data_shapes(monkeypatch, data)
 
     message = "model list is invalid" if isinstance(data, dict) else "model entry is invalid"
     with pytest.raises(AppServerProtocolError, match=message):
-        app_server_module._request_model_ids(
+        app_server_module._request_model_catalog(
             object(),
             object(),
             request_id=4,

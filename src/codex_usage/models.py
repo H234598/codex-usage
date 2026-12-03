@@ -334,6 +334,10 @@ class AccountUsage:
     model_capability_observations: tuple[dict[str, object], ...] = field(
         default_factory=tuple, repr=False
     )
+    model_capability_catalog: tuple[str, ...] | None = field(
+        default=None, compare=False, repr=False
+    )
+    model_capability_probe: str | None = field(default=None, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         if self.main is not None:
