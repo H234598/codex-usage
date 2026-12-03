@@ -49,6 +49,61 @@ def _projection_bytes() -> bytes:
     return serialize_pool_authority_projection(projection)
 
 
+def test_v3_projection_binds_fresh_model_observations_to_usage_generation():
+    from codex_usage.integration_pool_authority import (
+        PoolAuthorityInvalid,
+        build_pool_authority_projection,
+        parse_pool_authority_projection,
+        parse_pool_authority_source,
+        serialize_pool_authority_projection,
+    )
+
+    entry = {
+        "account_id": "synthetic-alpha",
+        "catalog_observed_at": "2026-08-31T11:55:00Z",
+        "catalog_fresh_until": "2026-08-31T12:10:00Z",
+        "catalog_visible": True,
+        "meter_visible": True,
+        "model_id": "gpt-6-luna",
+        "runner_id": "codex_cli",
+        "runner_invocable": True,
+        "supported_in_api": True,
+    }
+
+    def build(entries):
+        return build_pool_authority_projection(
+            source=parse_pool_authority_source(_source_bytes()),
+            usage_document=_usage_document(),
+            usage_binding_published_at="2026-08-31T12:00:00Z",
+            generation_id=GENERATION_ID,
+            release_id=RELEASE_ID,
+            usage_payload_sha256=PAYLOAD_DIGEST,
+            usage_binding_sha256=BINDING_DIGEST,
+            model_capabilities={"capability_schema_version": 1, "entries": entries},
+        )
+
+    projection = build([entry])
+    assert projection["pool_authority_schema_version"] == 3
+    assert projection["expires_at"] == "2026-08-31T12:10:00Z"
+    assert projection["model_capabilities"]["entries"] == [entry]
+    assert parse_pool_authority_projection(
+        serialize_pool_authority_projection(projection)
+    ) == projection
+    for entries in (
+        [{**entry, "account_id": "foreign-account"}],
+        [{**entry, "catalog_visible": False}],
+        [{**entry, "catalog_fresh_until": "2026-08-31T12:11:00Z"}],
+        [{
+            **entry,
+            "catalog_observed_at": "2026-08-31T11:45:00Z",
+            "catalog_fresh_until": "2026-08-31T12:00:00Z",
+        }],
+        [entry, entry],
+    ):
+        with pytest.raises(PoolAuthorityInvalid):
+            build(entries)
+
+
 def _request():
     from codex_usage.integration_pool_authority import PoolAuthorityRequest
 

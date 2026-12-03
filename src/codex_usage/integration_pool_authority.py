@@ -55,6 +55,18 @@ _PROJECTION_FIELDS = frozenset(
     )
 )
 _DIGEST_RE = re.compile(r"[0-9a-f]{64}")
+_CAPABILITY_FLAGS = frozenset(
+    ("catalog_visible", "meter_visible", "runner_invocable", "supported_in_api")
+)
+_CAPABILITY_ENTRY_FIELDS = _CAPABILITY_FLAGS | {
+    "account_id",
+    "catalog_fresh_until",
+    "catalog_observed_at",
+    "model_id",
+    "runner_id",
+}
+_CAPABILITY_TOKEN_RE = re.compile(r"[A-Za-z0-9_.:-]+")
+_MAX_MODEL_CAPABILITIES = 512
 _GENERATION_ID_RE = re.compile(r"[0-9a-f]{32}")
 _RELEASE_ID_RE = re.compile(r"0\.6\.542-[0-9a-f]{16}")
 _POOL_ID_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
@@ -273,11 +285,60 @@ def parse_pool_authority_source(payload: bytes) -> dict[str, object]:
     return source
 
 
+def _canonical_model_capabilities(
+    value: object, *, issued: datetime, account_ids: set[str]
+) -> tuple[dict[str, object], datetime]:
+    capability = _exact_object(value, frozenset(("capability_schema_version", "entries")))
+    schema = capability["capability_schema_version"]
+    entries = capability["entries"]
+    if type(schema) is not int or schema != 1 or type(entries) is not list:
+        _invalid()
+    if len(entries) > _MAX_MODEL_CAPABILITIES:
+        _invalid()
+    canonical_entries = []
+    keys = []
+    expiry = issued + POOL_AUTHORITY_TTL
+    for raw in entries:
+        entry = _exact_object(raw, _CAPABILITY_ENTRY_FIELDS)
+        account_id = _bounded_id(entry["account_id"], _ACCOUNT_ID_RE)
+        model_id = _bounded_id(entry["model_id"], _CAPABILITY_TOKEN_RE)
+        runner_id = _bounded_id(entry["runner_id"], _CAPABILITY_TOKEN_RE)
+        observed_at, observed = _timestamp(entry["catalog_observed_at"])
+        fresh_until, fresh = _timestamp(entry["catalog_fresh_until"])
+        if (
+            account_id not in account_ids
+            or len(model_id) > 128
+            or len(runner_id) > 64
+            or not observed <= issued < fresh
+            or fresh - observed != POOL_AUTHORITY_TTL
+            or any(type(entry[flag]) is not bool for flag in _CAPABILITY_FLAGS)
+            or (
+                not entry["catalog_visible"]
+                and (entry["supported_in_api"] or entry["runner_invocable"])
+            )
+        ):
+            _invalid()
+        keys.append((account_id, model_id, runner_id))
+        canonical_entries.append(
+            {**entry, "catalog_observed_at": observed_at, "catalog_fresh_until": fresh_until}
+        )
+        expiry = min(expiry, fresh)
+    if keys != sorted(set(keys)):
+        _invalid()
+    return {"capability_schema_version": 1, "entries": canonical_entries}, expiry
+
+
 def _canonical_projection(value: object) -> dict[str, object]:
-    projection = _exact_object(value, _PROJECTION_FIELDS)
+    if type(value) is not dict:
+        _invalid()
+    schema = value.get("pool_authority_schema_version")
+    projection_fields = (
+        _PROJECTION_FIELDS | {"model_capabilities"} if schema == 3 else _PROJECTION_FIELDS
+    )
+    projection = _exact_object(value, projection_fields)
     if (
-        type(projection["pool_authority_schema_version"]) is not int
-        or projection["pool_authority_schema_version"] != POOL_AUTHORITY_SCHEMA_VERSION
+        type(schema) is not int
+        or schema not in {POOL_AUTHORITY_SCHEMA_VERSION, 3}
         or projection["producer_version"] != PRODUCER_VERSION
     ):
         _invalid()
@@ -285,17 +346,27 @@ def _canonical_projection(value: object) -> dict[str, object]:
     expires_at, expires = _timestamp(projection["expires_at"])
     if not issued < expires <= issued + POOL_AUTHORITY_TTL:
         _invalid()
+    authorities = _canonical_authorities(projection["authorities"])
     canonical = {
-        "authorities": _canonical_authorities(projection["authorities"]),
+        "authorities": authorities,
         "expires_at": expires_at,
         "generation_id": _generation_id(projection["generation_id"]),
         "issued_at": issued_at,
-        "pool_authority_schema_version": POOL_AUTHORITY_SCHEMA_VERSION,
+        "pool_authority_schema_version": schema,
         "producer_version": PRODUCER_VERSION,
         "release_id": _release_id(projection["release_id"]),
         "usage_binding_sha256": _digest(projection["usage_binding_sha256"]),
         "usage_payload_sha256": _digest(projection["usage_payload_sha256"]),
     }
+    if schema == 3:
+        capabilities, capability_expiry = _canonical_model_capabilities(
+            projection["model_capabilities"],
+            issued=issued,
+            account_ids={cast(str, authority["account_id"]) for authority in authorities},
+        )
+        if expires > capability_expiry:
+            _invalid()
+        canonical["model_capabilities"] = capabilities
     try:
         _scan_secrets(canonical)
     except IntegrationInvalidSource as exc:
@@ -333,6 +404,7 @@ def build_pool_authority_projection(
     release_id: str,
     usage_payload_sha256: str,
     usage_binding_sha256: str,
+    model_capabilities: object = None,
 ) -> dict[str, object]:
     source_document = _canonical_source(source)
     try:
@@ -365,7 +437,6 @@ def build_pool_authority_projection(
         account_usable[cast(str, account["account_id"])] = usable
         if usable:
             expirations.append(fresh_until)
-    expires = min(expirations)
     authorities = []
     for source_authority in cast(
         list[dict[str, object]], source_document["authorities"]
@@ -376,9 +447,8 @@ def build_pool_authority_projection(
             authority["persistent_leadership_eligible"] = False
             authority["long_running_leadership_eligible"] = False
         authorities.append(authority)
-    projection = {
+    projection: dict[str, object] = {
         "authorities": authorities,
-        "expires_at": expires.isoformat().replace("+00:00", "Z"),
         "generation_id": _generation_id(generation_id),
         "issued_at": issued_at,
         "pool_authority_schema_version": POOL_AUTHORITY_SCHEMA_VERSION,
@@ -387,6 +457,14 @@ def build_pool_authority_projection(
         "usage_binding_sha256": _digest(usage_binding_sha256),
         "usage_payload_sha256": _digest(usage_payload_sha256),
     }
+    if model_capabilities is not None:
+        capabilities, capability_expiry = _canonical_model_capabilities(
+            model_capabilities, issued=issued, account_ids=account_ids
+        )
+        projection["pool_authority_schema_version"] = 3
+        projection["model_capabilities"] = capabilities
+        expirations.append(capability_expiry)
+    projection["expires_at"] = min(expirations).isoformat().replace("+00:00", "Z")
     return _canonical_projection(projection)
 
 
