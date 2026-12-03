@@ -10,6 +10,7 @@ import signal
 import subprocess
 import threading
 import time
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -108,6 +109,7 @@ def fetch_account_usage_app_server(
             codex_command=codex_command,
             expected_plan_type=auth_plan_type_before,
             expected_email=auth_email_before,
+            expected_account_id=auth_account_id_before,
             hive_model_probe=hive_model_probe,
         )
         (
@@ -136,6 +138,8 @@ def fetch_account_usage_app_server(
             captured_at=captured_at,
             model_ids=payload.get("_model_ids", ()),
         )
+        if main is not None and _ordinary_usage_denied(payload):
+            main = replace(main, allowed=False)
         has_dynamic_usage = bool(
             main and main.has_valid_usage
         )
@@ -256,6 +260,7 @@ def _read_rate_limits(
     codex_command: str | None,
     expected_plan_type: str | None,
     expected_email: str | None,
+    expected_account_id: str | None = None,
     hive_model_probe: str | None = None,
 ) -> dict[str, Any]:
     _validate_codex_home(codex_home)
@@ -331,17 +336,30 @@ def _read_rate_limits(
                     )
             return account
 
+        def read_rate_limits(request_id: int) -> dict[str, Any]:
+            rate_limits = _request_rate_limits(
+                process,
+                reader,
+                request_id=request_id,
+                deadline=deadline,
+                stderr_reader=stderr_reader,
+            )
+            response_account_id = rate_limits.get("accountId")
+            if (
+                response_account_id is not None
+                and (expected_account_id is not None or hive_model_probe is not None)
+                and response_account_id != expected_account_id
+            ):
+                raise AppServerProtocolError(
+                    "Codex app server quota account differs from auth.json"
+                )
+            return rate_limits
+
         def read_account_and_catalog(
             request_id: int, *, refresh_token: bool
         ) -> dict[str, Any]:
             account_payload = read_account(request_id, refresh_token=refresh_token)
-            rate_limits = _request_rate_limits(
-                process,
-                reader,
-                request_id=request_id + 1,
-                deadline=deadline,
-                stderr_reader=stderr_reader,
-            )
+            rate_limits = read_rate_limits(request_id + 1)
             model_ids, visible_model_ids = _request_model_catalog(
                 process,
                 reader,
@@ -353,7 +371,8 @@ def _read_rate_limits(
             result = _with_model_ids(rate_limits, model_ids)
             result["account"] = account_payload
             result["_visible_model_ids"] = (
-                visible_model_ids if rate_limits.get("ordinaryUsageAllowed") is True else ()
+                visible_model_ids if visible_model_ids and _ordinary_quota_available(rate_limits)
+                else ()
             )
             return result
 
@@ -366,21 +385,27 @@ def _read_rate_limits(
         if (
             hive_model_probe is not None
             and hive_model_probe in result["_visible_model_ids"]
-            and _ordinary_quota_available(result)
         ):
-            try:
-                observation = _probe_hive_model(
-                    process,
-                    reader,
-                    stderr_reader,
-                    model=hive_model_probe,
-                    cwd=codex_home,
-                    deadline=deadline,
-                )
-            except AppServerError:
-                observation = None
-            if observation is not None:
-                result["_hive_model_probe"] = observation
+            observation, meter_limit_reached = _probe_hive_model(
+                process,
+                reader,
+                stderr_reader,
+                model=hive_model_probe,
+                cwd=codex_home,
+                deadline=deadline,
+            )
+            # A terminal turn may have consumed quota even when the probe failed.
+            post_turn = _with_model_ids(read_rate_limits(9), result["_model_ids"])
+            post_turn["account"] = result["account"]
+            if meter_limit_reached and not _ordinary_usage_denied(post_turn):
+                raise AppServerProtocolError("Codex app server quota conflicts with probe meter")
+            quota_available = _ordinary_quota_available(post_turn)
+            post_turn["_visible_model_ids"] = (
+                result["_visible_model_ids"] if quota_available else ()
+            )
+            if observation is not None and quota_available:
+                post_turn["_hive_model_probe"] = observation
+            result = post_turn
         return result
     finally:
         _stop_process(process, readers=(reader, stderr_reader))
@@ -474,17 +499,30 @@ def _with_model_ids(
 
 
 def _ordinary_quota_available(payload: dict[str, Any]) -> bool:
-    if payload.get("ordinaryUsageAllowed") is not True:
+    if payload.get("ordinaryUsageAllowed") is not True or _ordinary_usage_denied(payload):
         return False
-    windows = tuple(window for window in _windows_from_response(payload) if window is not None)
     now = datetime.now(UTC)
-    return bool(windows) and all(
-        (remaining := window.remaining_percent) is not None
-        and remaining > 0
-        and window.reset_at is not None
-        and window.reset_at > now
-        for window in windows
+    main, _ = parse_app_server_usage_pools(payload, captured_at=now)
+    return bool(
+        main
+        and main.has_valid_usage
+        and not main.exhausted
+        and any(_windows_from_response(payload))
+        and all(window.reset_at is not None and window.reset_at > now for window in main.windows)
     )
+
+
+def _ordinary_usage_denied(payload: dict[str, Any]) -> bool:
+    by_id = payload.get("rateLimitsByLimitId")
+    codex = by_id.get("codex") if isinstance(by_id, dict) else None
+    return payload.get("ordinaryUsageAllowed") is False or any(
+        _rate_limit_reported(snapshot) for snapshot in (payload.get("rateLimits"), codex)
+    )
+
+
+def _rate_limit_reported(snapshot: object) -> bool:
+    limit_reached = snapshot.get("rateLimitReachedType") if isinstance(snapshot, dict) else None
+    return limit_reached is not None and limit_reached is not False
 
 
 def _probe_hive_model(
@@ -495,7 +533,7 @@ def _probe_hive_model(
     model: str,
     cwd: Path,
     deadline: float,
-) -> dict[str, object] | None:
+) -> tuple[dict[str, object] | None, bool]:
     _send(
         process,
         {
@@ -530,7 +568,7 @@ def _probe_hive_model(
         or thread_result.get("model") != model
         or thread_result.get("modelProvider") != "openai"
     ):
-        return None
+        return None, False
 
     pending: list[dict[str, Any]] = []
     _send(
@@ -559,8 +597,9 @@ def _probe_hive_model(
     turn = result.get("turn")
     turn_id = turn.get("id") if isinstance(turn, dict) else None
     if not isinstance(turn_id, str) or not turn_id:
-        return None
+        raise AppServerProtocolError("Codex app server probe turn identity is missing")
     turn_started = found_meter = found_reply = False
+    unexpected_turn_event = meter_limit_reached = False
     for index in range(APP_SERVER_MAX_MESSAGES):
         message = pending[index] if index < len(pending) else _read_server_message(reader, deadline)
         method, params = message.get("method"), message.get("params")
@@ -568,14 +607,15 @@ def _probe_hive_model(
             continue
         if method == "account/rateLimits/updated" and turn_started:
             limits = params.get("rateLimits")
-            found_meter |= (
-                isinstance(limits, dict)
-                and limits.get("limitId") == "codex"
-                and any(
-                    isinstance(window, dict) and _valid_used_percent(window)
-                    for window in (limits.get("primary"), limits.get("secondary"))
+            if isinstance(limits, dict) and limits.get("limitId") == "codex":
+                windows = tuple(
+                    window for window in (limits.get("primary"), limits.get("secondary"))
+                    if isinstance(window, dict) and _valid_used_percent(window)
                 )
-            )
+                meter_limit_reached |= _rate_limit_reported(limits) or any(
+                    window["usedPercent"] == 100 for window in windows
+                )
+                found_meter |= bool(windows)
         if params.get("threadId") != thread_id:
             continue
         if method == "turn/started":
@@ -585,8 +625,14 @@ def _probe_hive_model(
             item = params.get("turn")
             if not isinstance(item, dict) or item.get("id") != turn_id:
                 continue
-            if item.get("status") != "completed" or not found_reply or not found_meter:
-                return None
+            if (
+                item.get("status") != "completed"
+                or not found_reply
+                or not found_meter
+                or unexpected_turn_event
+                or meter_limit_reached
+            ):
+                return None, meter_limit_reached
             observed = datetime.now(UTC)
             return {
                 "catalog_observed_at": observed.isoformat().replace("+00:00", "Z"),
@@ -599,21 +645,22 @@ def _probe_hive_model(
                 "runner_id": "codex_cli",
                 "runner_invocable": True,
                 "supported_in_api": True,
-            }
+            }, False
         if params.get("turnId") != turn_id:
             continue
         if method == "model/rerouted":
-            return None
+            unexpected_turn_event = True
         if method in {"item/started", "item/completed"}:
             item = params.get("item")
             if not isinstance(item, dict):
-                return None
+                unexpected_turn_event = True
+                continue
             item_type = item.get("type")
             if item_type not in {"userMessage", "agentMessage", "reasoning", "plan"}:
-                return None
+                unexpected_turn_event = True
             if method == "item/completed" and item_type == "agentMessage":
                 found_reply = item.get("text") == _HIVE_PROBE_REPLY
-    return None
+    raise AppServerProtocolError("Codex app server probe turn did not complete")
 
 
 def _resolve_codex(explicit: str | None) -> str:

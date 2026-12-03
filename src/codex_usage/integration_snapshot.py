@@ -475,6 +475,7 @@ def _current_model_observations(
         or usage.stale
         or usage.cache_invalidated
         or usage.fallback_reason is not None
+        or _main_pool_denied(usage)
     ):
         return ()
     try:
@@ -580,6 +581,11 @@ def _status_text(status: AccountStatus) -> str:
     if status.value not in {"ok", "partial", "error", "login_required"}:
         _invalid()
     return status.value
+
+
+def _main_pool_denied(usage: AccountUsage) -> bool:
+    main = usage.main
+    return isinstance(main, UsagePool) and (main.allowed is False or main.limit_reached is True)
 
 
 def _credit_projection(
@@ -732,6 +738,8 @@ def build_schema2_document(
         seen.add(usage.account_id)
         _credit_projection(usage.credits)
         status_text = _status_text(usage.status)
+        if status_text == "ok" and _main_pool_denied(usage):
+            status_text = "partial"
         capture = (
             usage.values_captured_at
             if usage.values_captured_at is not None

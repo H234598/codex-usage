@@ -131,6 +131,19 @@ def _write_current_fixture(current_dir: Path, usage: AccountUsage) -> Path:
     return path
 
 
+@pytest.mark.parametrize("denial", ({"allowed": False}, {"limit_reached": True}))
+def test_snapshot_marks_denied_ordinary_usage_partial_with_observed_limit(denial):
+    usage = _usage("alpha")
+    usage = replace(usage, main=replace(usage.main, **denial))
+
+    [account] = snapshot_module.build_schema2_document((usage,), generated_at=GENERATED)[
+        "accounts"
+    ]
+
+    assert account["status"] == "partial"
+    assert account["limits"][0]["remaining_percent"] == 75.0
+
+
 def _cache_path(tmp_path: Path) -> Path:
     directory = tmp_path / "state" / "codex-usage" / "integration"
     directory.mkdir(parents=True, mode=0o700)
