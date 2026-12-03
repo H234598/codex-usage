@@ -10,7 +10,7 @@ import signal
 import subprocess
 import threading
 import time
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -44,6 +44,8 @@ APP_SERVER_MAX_MESSAGES = 100
 APP_SERVER_STDERR_BYTES = 4096
 APP_SERVER_READER_JOIN_TIMEOUT_SECONDS = 2
 TOKEN_REFRESH_WINDOW_SECONDS = 15 * 60
+HIVE_PROBE_MODELS = ("gpt-6-luna", "gpt-6-sol")
+_HIVE_PROBE_REPLY = "HIVE_MODEL_PROBE_OK"
 
 
 class AppServerError(Exception):
@@ -80,9 +82,12 @@ def fetch_account_usage_app_server(
     *,
     timeout_seconds: int | float = APP_SERVER_TIMEOUT_SECONDS,
     codex_command: str | None = None,
+    hive_model_probe: str | None = None,
 ) -> AccountUsage:
     if not isinstance(account, Account):
         raise ValueError("account is invalid")
+    if hive_model_probe is not None and hive_model_probe not in HIVE_PROBE_MODELS:
+        raise ValueError("unsupported Hive probe model")
     captured_at = datetime.now(tz=LOCAL_TZ)
     try:
         (
@@ -103,6 +108,7 @@ def fetch_account_usage_app_server(
             codex_command=codex_command,
             expected_plan_type=auth_plan_type_before,
             expected_email=auth_email_before,
+            hive_model_probe=hive_model_probe,
         )
         (
             _,
@@ -138,6 +144,7 @@ def fetch_account_usage_app_server(
             if has_dynamic_usage
             else AccountStatus.PARTIAL
         )
+        observation = payload.get("_hive_model_probe")
         return AccountUsage(
             account_id=account.id,
             label=account.label,
@@ -166,6 +173,11 @@ def fetch_account_usage_app_server(
             backend_used=APP_SERVER_BACKEND,
             backend_user_id=auth_user_id,
             backend_account_id=auth_account_id,
+            model_capability_observations=(
+                ({**observation, "account_id": account.id},)
+                if observation is not None
+                else ()
+            ),
         )
     except (DirectAuthError, AppServerAuthError) as exc:
         return AccountUsage(
@@ -242,6 +254,7 @@ def _read_rate_limits(
     codex_command: str | None,
     expected_plan_type: str | None,
     expected_email: str | None,
+    hive_model_probe: str | None = None,
 ) -> dict[str, Any]:
     _validate_codex_home(codex_home)
     command = _resolve_codex(codex_command)
@@ -262,7 +275,8 @@ def _read_rate_limits(
                         "name": "codex_usage",
                         "title": "codex-usage",
                         "version": __version__,
-                    }
+                    },
+                    **({"capabilities": {"experimentalApi": True}} if hive_model_probe else {}),
                 },
             },
             deadline=deadline,
@@ -315,50 +329,54 @@ def _read_rate_limits(
                     )
             return account
 
-        try:
-            account_payload = read_account(2, refresh_token=refresh)
+        def read_account_and_catalog(
+            request_id: int, *, refresh_token: bool
+        ) -> tuple[dict[str, Any], tuple[str, ...]]:
+            account_payload = read_account(request_id, refresh_token=refresh_token)
             rate_limits = _request_rate_limits(
                 process,
                 reader,
-                request_id=3,
+                request_id=request_id + 1,
                 deadline=deadline,
                 stderr_reader=stderr_reader,
             )
-            rate_limits = dict(rate_limits)
-            rate_limits["account"] = account_payload
-            return _with_model_ids(
-                rate_limits,
-                _request_model_ids(
-                    process,
-                    reader,
-                    request_id=4,
-                    deadline=deadline,
-                    stderr_reader=stderr_reader,
-                ),
+            model_ids = _request_model_ids(
+                process,
+                reader,
+                request_id=request_id + 2,
+                deadline=deadline,
+                stderr_reader=stderr_reader,
+                include_hidden=hive_model_probe is None,
             )
+            result = _with_model_ids(rate_limits, model_ids)
+            result["account"] = account_payload
+            return result, model_ids
+
+        try:
+            result, model_ids = read_account_and_catalog(2, refresh_token=refresh)
         except AppServerAuthError:
             if refresh:
                 raise
-            account_payload = read_account(4, refresh_token=True)
-            rate_limits = _request_rate_limits(
-                process,
-                reader,
-                request_id=5,
-                deadline=deadline,
-                stderr_reader=stderr_reader,
-            )
-            rate_limits = dict(rate_limits)
-            rate_limits["account"] = account_payload
-            return _with_model_ids(
-                rate_limits,
-                _request_model_ids(
+            result, model_ids = read_account_and_catalog(4, refresh_token=True)
+        if (
+            hive_model_probe is not None
+            and hive_model_probe in model_ids
+            and _ordinary_quota_available(result)
+        ):
+            try:
+                observation = _probe_hive_model(
                     process,
                     reader,
-                    request_id=6,
+                    stderr_reader,
+                    model=hive_model_probe,
+                    cwd=codex_home,
                     deadline=deadline,
-                    stderr_reader=stderr_reader,
-                ),
-            )
+                )
+            except AppServerError:
+                observation = None
+            if observation is not None:
+                result["_hive_model_probe"] = observation
+        return result
     finally:
         _stop_process(process, readers=(reader, stderr_reader))
 
@@ -400,13 +418,14 @@ def _request_model_ids(
     request_id: int,
     deadline: float,
     stderr_reader: _StderrReader,
+    include_hidden: bool = True,
 ) -> tuple[str, ...]:
     _send(
         process,
         {
             "method": "model/list",
             "id": request_id,
-            "params": {"includeHidden": True, "limit": 100},
+            "params": {"includeHidden": include_hidden, "limit": 100},
         },
         deadline=deadline,
     )
@@ -445,6 +464,149 @@ def _with_model_ids(
     result = dict(rate_limits)
     result["_model_ids"] = model_ids
     return result
+
+
+def _ordinary_quota_available(payload: dict[str, Any]) -> bool:
+    if payload.get("ordinaryUsageAllowed") is not True:
+        return False
+    windows = tuple(window for window in _windows_from_response(payload) if window is not None)
+    now = datetime.now(UTC)
+    return bool(windows) and all(
+        (remaining := window.remaining_percent) is not None
+        and remaining > 0
+        and window.reset_at is not None
+        and window.reset_at > now
+        for window in windows
+    )
+
+
+def _probe_hive_model(
+    process: subprocess.Popen[bytes],
+    reader: _LineReader,
+    stderr_reader: _StderrReader,
+    *,
+    model: str,
+    cwd: Path,
+    deadline: float,
+) -> dict[str, object] | None:
+    _send(
+        process,
+        {
+            "id": 7,
+            "method": "thread/start",
+            "params": {
+                "model": model,
+                "modelProvider": "openai",
+                "allowProviderModelFallback": False,
+                "approvalPolicy": "never",
+                "cwd": str(cwd),
+                "ephemeral": True,
+                "sandbox": "read-only",
+                "config": {
+                    "features.apps": False,
+                    "features.hooks": False,
+                    "features.plugins": False,
+                    "features.shell_tool": False,
+                    "mcp_servers": {},
+                    "web_search": "disabled",
+                },
+            },
+        },
+        deadline=deadline,
+    )
+    thread_result = _response_for(reader, 7, deadline=deadline, stderr_reader=stderr_reader)
+    thread = thread_result.get("thread")
+    thread_id = thread.get("id") if isinstance(thread, dict) else None
+    if (
+        not isinstance(thread_id, str)
+        or not thread_id
+        or thread_result.get("model") != model
+        or thread_result.get("modelProvider") != "openai"
+    ):
+        return None
+
+    pending: list[dict[str, Any]] = []
+    _send(
+        process,
+        {
+            "id": 8,
+            "method": "turn/start",
+            "params": {
+                "threadId": thread_id,
+                "model": model,
+                "effort": "low",
+                "input": [
+                    {
+                        "type": "text",
+                        "text": f"Reply with exactly {_HIVE_PROBE_REPLY}. Do not use any tools.",
+                        "text_elements": [],
+                    }
+                ],
+            },
+        },
+        deadline=deadline,
+    )
+    result = _response_for(
+        reader, 8, deadline=deadline, stderr_reader=stderr_reader, pending=pending
+    )
+    turn = result.get("turn")
+    turn_id = turn.get("id") if isinstance(turn, dict) else None
+    if not isinstance(turn_id, str) or not turn_id:
+        return None
+    turn_started = found_meter = found_reply = False
+    for index in range(APP_SERVER_MAX_MESSAGES):
+        message = pending[index] if index < len(pending) else _read_server_message(reader, deadline)
+        method, params = message.get("method"), message.get("params")
+        if not isinstance(params, dict):
+            continue
+        if method == "account/rateLimits/updated" and turn_started:
+            limits = params.get("rateLimits")
+            found_meter |= (
+                isinstance(limits, dict)
+                and limits.get("limitId") == "codex"
+                and any(
+                    isinstance(window, dict) and _valid_used_percent(window)
+                    for window in (limits.get("primary"), limits.get("secondary"))
+                )
+            )
+        if params.get("threadId") != thread_id:
+            continue
+        if method == "turn/started":
+            item = params.get("turn")
+            turn_started |= isinstance(item, dict) and item.get("id") == turn_id
+        if method == "turn/completed":
+            item = params.get("turn")
+            if not isinstance(item, dict) or item.get("id") != turn_id:
+                continue
+            if item.get("status") != "completed" or not found_reply or not found_meter:
+                return None
+            observed = datetime.now(UTC)
+            return {
+                "catalog_observed_at": observed.isoformat().replace("+00:00", "Z"),
+                "catalog_fresh_until": (observed + timedelta(minutes=15))
+                .isoformat()
+                .replace("+00:00", "Z"),
+                "catalog_visible": True,
+                "meter_visible": True,
+                "model_id": model,
+                "runner_id": "codex_cli",
+                "runner_invocable": True,
+                "supported_in_api": True,
+            }
+        if params.get("turnId") != turn_id:
+            continue
+        if method == "model/rerouted":
+            return None
+        if method in {"item/started", "item/completed"}:
+            item = params.get("item")
+            if not isinstance(item, dict):
+                return None
+            item_type = item.get("type")
+            if item_type not in {"userMessage", "agentMessage", "reasoning", "plan"}:
+                return None
+            if method == "item/completed" and item_type == "agentMessage":
+                found_reply = item.get("text") == _HIVE_PROBE_REPLY
+    return None
 
 
 def _resolve_codex(explicit: str | None) -> str:
@@ -576,26 +738,13 @@ def _response_for(
     *,
     deadline: float,
     stderr_reader: _StderrReader,
+    pending: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     for _ in range(APP_SERVER_MAX_MESSAGES):
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise AppServerFetchError("codex app server timed out")
-        try:
-            item = reader.items.get(timeout=remaining)
-        except queue.Empty as exc:
-            raise AppServerFetchError("codex app server timed out") from exc
-        if isinstance(item, Exception):
-            if isinstance(item, EOFError):
-                raise AppServerUnavailableError("codex app server exited unexpectedly") from item
-            raise AppServerProtocolError(str(item)) from item
-        try:
-            payload = loads_strict(item.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError) as exc:
-            raise AppServerProtocolError("codex app server returned invalid JSON") from exc
-        if not isinstance(payload, dict) or not _response_id_matches(
-            payload.get("id"), request_id
-        ):
+        payload = _read_server_message(reader, deadline)
+        if not _response_id_matches(payload.get("id"), request_id):
+            if pending is not None and "method" in payload:
+                pending.append(payload)
             continue
         if "error" in payload:
             error = payload["error"]
@@ -609,6 +758,25 @@ def _response_for(
             raise AppServerProtocolError("codex app server result is not an object")
         return result
     raise AppServerProtocolError("too many codex app server messages")
+
+
+def _read_server_message(reader: _LineReader, deadline: float) -> dict[str, Any]:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise AppServerFetchError("codex app server timed out")
+    try:
+        item = reader.items.get(timeout=remaining)
+    except queue.Empty as exc:
+        raise AppServerFetchError("codex app server timed out") from exc
+    if isinstance(item, Exception):
+        if isinstance(item, EOFError):
+            raise AppServerUnavailableError("codex app server exited unexpectedly") from item
+        raise AppServerProtocolError(str(item)) from item
+    try:
+        payload = loads_strict(item.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise AppServerProtocolError("codex app server returned invalid JSON") from exc
+    return payload if isinstance(payload, dict) else {}
 
 
 def _response_id_matches(value: Any, request_id: int) -> bool:

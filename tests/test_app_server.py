@@ -154,6 +154,7 @@ def _fake_codex(
     model_id: str = "gpt-5.3-codex-spark",
     primary_used_percent: int = 17,
     primary_resets_at: int = 1_780_000_000,
+    hive_probe_result: str | None = None,
 ) -> str:
     reject_initial = str(reject_initial_account_read)
     plan_field = f", 'planType': {account_plan_type!r}" if account_plan_type else ""
@@ -225,6 +226,28 @@ for line in sys.stdin:
                 "model": {model_id!r},
             }}]}},
         }}), flush=True)
+    elif method == "thread/start" and {hive_probe_result!r} is not None:
+        print(json.dumps({{"id": message["id"], "result": {{
+            "thread": {{"id": "test-thread"}}, "model": {model_id!r}, "modelProvider": "openai",
+        }}}}), flush=True)
+    elif method == "turn/start" and {hive_probe_result!r} is not None:
+        def emit(method, **params):
+            print(json.dumps({{"method": method, "params": params}}), flush=True)
+
+        print(json.dumps({{"id": message["id"], "result": {{
+            "turn": {{"id": "test-turn"}},
+        }}}}), flush=True)
+        emit("turn/started", threadId="test-thread", turn={{"id": "test-turn"}})
+        if {hive_probe_result!r} != "no-meter":
+            emit("account/rateLimits/updated", rateLimits={{
+                "limitId": "codex", "primary": {{"usedPercent": 17}},
+            }})
+        if {hive_probe_result!r} == "rerouted":
+            emit("model/rerouted", threadId="test-thread", turnId="test-turn")
+        emit("item/completed", threadId="test-thread", turnId="test-turn",
+             item={{"type": "agentMessage", "text": "HIVE_MODEL_PROBE_OK"}})
+        emit("turn/completed", threadId="test-thread",
+             turn={{"id": "test-turn", "status": "completed"}})
 """
     path.write_text(source, encoding="utf-8")
     path.chmod(0o700)
@@ -457,6 +480,60 @@ def test_app_server_fetch_uses_only_account_methods(tmp_path):
         "model/list",
     ]
     assert not any(method.startswith(("thread/", "turn/")) for method in methods)
+
+
+@pytest.mark.parametrize("outcome", ("success", "no-meter", "rerouted", "exhausted"))
+def test_hive_model_evidence_requires_a_metered_turn_without_rerouting(tmp_path, outcome):
+    now = datetime.now(UTC)
+    auth_file = tmp_path / "auth.json"
+    _auth(auth_file, now + timedelta(hours=1))
+    reset = int((now + timedelta(hours=1)).timestamp())
+    requests = tmp_path / "requests.json"
+    command = _fake_codex(
+        tmp_path / "codex",
+        requests,
+        rate_limits_extra_payload={
+            "ordinaryUsageAllowed": True,
+            "rateLimits": {
+                "secondary": {
+                    "usedPercent": 100 if outcome == "exhausted" else 42,
+                    "windowDurationMins": 10080,
+                    "resetsAt": reset,
+                },
+            },
+        },
+        model_id="gpt-6-luna",
+        hive_probe_result=outcome,
+    )
+    usage = fetch_account_usage_app_server(
+        Account(
+            id="alpha",
+            label="Alpha",
+            profile_dir=str(tmp_path / "profile"),
+            auth_json_path=str(auth_file),
+            backend="app-server",
+        ),
+        codex_command=command,
+        hive_model_probe="gpt-6-luna",
+    )
+    sent = json.loads(requests.read_text())
+    assert usage.status is AccountStatus.OK
+    if outcome == "exhausted":
+        assert sent[-1]["method"] == "model/list"
+        assert not usage.model_capability_observations
+        return
+    thread, turn = sent[-2:]
+    assert thread["params"]["ephemeral"] is True
+    assert thread["params"]["allowProviderModelFallback"] is False
+    assert turn["params"]["effort"] == "low"
+    if outcome == "success":
+        (observation,) = usage.model_capability_observations
+        assert observation["account_id"] == "alpha"
+        assert observation["model_id"] == "gpt-6-luna"
+        assert observation["meter_visible"] is True
+        assert observation["runner_invocable"] is True
+    else:
+        assert usage.model_capability_observations == ()
 
 
 def test_app_server_preserves_absolute_account_credits(tmp_path):

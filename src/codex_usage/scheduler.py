@@ -15,7 +15,7 @@ from threading import Event
 from typing import Any, cast
 
 from .account_lock import account_lock
-from .app_server import AppServerUnavailableError, fetch_account_usage_app_server
+from .app_server import HIVE_PROBE_MODELS, AppServerUnavailableError, fetch_account_usage_app_server
 from .config import MAX_CONFIG_ACCOUNTS, AppConfig
 from .direct import (
     DirectAuthError,
@@ -129,12 +129,24 @@ def fetch_all(
     backend_override: str | None = None,
     auth_json_path: Path | None = None,
     save_snapshots: bool = False,
+    hive_model_probe: str | None = None,
 ) -> list[AccountUsage]:
     if not isinstance(config, AppConfig):
         raise ValueError("config is invalid")
     _validated_interval_seconds(config.interval_seconds)
     auth_json_path = _validated_auth_json_path(auth_json_path)
     account_list = _bounded_account_list(accounts)
+    if hive_model_probe is not None and (
+        hive_model_probe not in HIVE_PROBE_MODELS
+        or len(account_list) != 1
+        or headed
+        or direct
+        or backend_override is not None
+        or auth_json_path is not None
+        or account_list[0].backend != "app-server"
+        or not save_snapshots
+    ):
+        raise ValueError("Hive model evidence requires one configured App Server account")
     # A single-account command must not bypass ambiguity detection by selecting
     # only one row from a configuration that contains a shared user identity.
     configured_accounts = _bounded_account_list(config.accounts)
@@ -152,6 +164,10 @@ def fetch_all(
         identity_scope,
         auth_json_path=auth_json_path,
     )
+    if hive_model_probe is not None and account_list[0].id in (
+        ambiguous_direct_accounts | unattributed_direct_accounts | shared_direct_auth_accounts
+    ):
+        raise ValueError("Hive model evidence requires an unambiguous account identity")
     serial_fetch_required = _serial_fetch_required(
         account_list,
         headed=headed,
@@ -182,6 +198,7 @@ def fetch_all(
             auth_json_path=auth_json_path,
             global_lock_held=serial_fetch_required,
             reject_ambiguous_backend_identity=account.id in ambiguous_direct_accounts,
+            **({"hive_model_probe": hive_model_probe} if hive_model_probe else {}),
         )
         try:
             current_state_generation = load_state_generation(account.id)
@@ -472,6 +489,7 @@ def _fetch_one(
     auth_json_path: Path | None,
     global_lock_held: bool = False,
     reject_ambiguous_backend_identity: bool = False,
+    hive_model_probe: str | None = None,
 ) -> AccountUsage:
     backend: object = None
     backend_used: object = None
@@ -500,13 +518,18 @@ def _fetch_one(
                 if backend == "app-server":
                     backend_used = "app-server"
                     try:
-                        usage = fetch_account_usage_app_server(account)
+                        usage = fetch_account_usage_app_server(
+                            account,
+                            **({"hive_model_probe": hive_model_probe} if hive_model_probe else {}),
+                        )
                         return replace(
                             usage,
                             backend_configured=effective_backend,
                             backend_used="app-server",
                         )
                     except AppServerUnavailableError as exc:
+                        if hive_model_probe is not None:
+                            raise
                         backend_used = "direct"
                         if reject_ambiguous_backend_identity:
                             usage = fetch_account_usage_direct(

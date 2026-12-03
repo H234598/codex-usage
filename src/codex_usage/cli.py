@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 
 from . import __version__
 from .account_lock import account_lock
+from .app_server import HIVE_PROBE_MODELS
 from .bridge import (
     MAX_INGEST_BYTES,
     ingest_and_save,
@@ -693,6 +694,11 @@ def _build_parser() -> argparse.ArgumentParser:
     once.add_argument("--direct", action="store_true", help="Ohne Browser ueber auth.json abrufen")
     once.add_argument("--backend", choices=SUPPORTED_BACKENDS)
     once.add_argument("--auth-json", type=Path, help="auth.json fuer direkten Abruf ueberschreiben")
+    once.add_argument(
+        "--hive-model-evidence",
+        choices=HIVE_PROBE_MODELS,
+        help="Einen kurzen Modellnachweis auf genau einem App-Server-Konto erfassen",
+    )
     once.set_defaults(func=_cmd_once)
 
     watch_cmd = sub.add_parser("watch", help="Alle 5 Minuten fortlaufend auslesen")
@@ -2510,6 +2516,7 @@ def _cmd_once(args: argparse.Namespace) -> int:
     direct = bool(args.direct or args.auth_json or backend_override == "direct")
     if direct:
         _validate_direct_auth_mapping(accounts, args.auth_json)
+    hive_model_probe = getattr(args, "hive_model_evidence", None)
     usages = fetch_all(
         config,
         accounts,
@@ -2518,8 +2525,15 @@ def _cmd_once(args: argparse.Namespace) -> int:
         backend_override=backend_override,
         auth_json_path=args.auth_json,
         save_snapshots=True,
+        **({"hive_model_probe": hive_model_probe} if hive_model_probe else {}),
     )
     print(render_json(usages) if args.format == "json" else render_table(usages))
+    if hive_model_probe is not None and not any(
+        isinstance(usage, AccountUsage) and usage.model_capability_observations
+        for usage in usages
+    ):
+        print("Kein Hive-Modellnachweis erfasst.", file=sys.stderr)
+        return 2
     return 0 if _all_usage_results_valid(usages, (account.id for account in accounts)) else 2
 
 
