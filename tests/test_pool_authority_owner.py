@@ -73,6 +73,126 @@ def _save_complete_authority(
     return config_path, state_home, saved
 
 
+def test_config_expands_explicit_provider_profiles_and_keeps_them_in_toml(tmp_path):
+    from codex_usage.config import _to_toml
+
+    config_path = tmp_path / "config" / "config.toml"
+    save_config(
+        AppConfig(accounts=(_account("bravo", tmp_path), _account("alpha", tmp_path))),
+        config_path,
+    )
+    text = config_path.read_text() + """
+[pool_authority]
+generation = 1
+
+[pool_authority.profiles.openai]
+hive_available = true
+allowed_model_families = ["astra", "luna", "sol"]
+reasoning_minimum = "low"
+reasoning_maximum = "max"
+allowed_lifecycles = ["ephemeral", "persistent", "session"]
+persistent_leadership_eligible = true
+long_running_leadership_eligible = true
+
+[pool_authority.accounts.bravo]
+provider = "openai"
+pool_id = "2"
+long_running_leadership_eligible = false
+
+[pool_authority.accounts.alpha]
+provider = "openai"
+pool_id = "1"
+"""
+    config_path.write_text(text)
+    config = load_config(config_path)
+    alpha, bravo = config.pool_authority.authorities
+    assert (alpha.account_id, alpha.pool_id, alpha.provider) == ("alpha", "1", "openai")
+    assert alpha.allowed_model_families == ("astra", "luna", "sol")
+    assert alpha.long_running_leadership_eligible is True
+    assert bravo.long_running_leadership_eligible is False
+    serialized = _to_toml(config)
+    assert "[pool_authority.profiles." in serialized
+    assert "[[pool_authority.authorities]]" not in serialized
+    config_path.write_text(serialized)
+    assert load_config(config_path) == config
+    for invalid in (
+        text.replace('provider = "openai"', 'provider = "unconfigured"', 1),
+        text.replace('pool_id = "2"', 'pool_id = "1"', 1),
+        text.replace('reasoning_maximum = "max"\n', "", 1),
+    ):
+        config_path.write_text(invalid)
+        with pytest.raises(ValueError):
+            load_config(config_path)
+
+
+def test_owner_publishes_profiles_and_keeps_the_first_allocated_pool_ids(tmp_path):
+    from codex_usage.pool_authority_owner import save_pool_authority_profiles
+
+    config_path = tmp_path / "config" / "config.toml"
+    state_home = tmp_path / "state"
+    save_config(
+        AppConfig(accounts=(_account("charlie", tmp_path), _account("alpha", tmp_path))),
+        config_path,
+    )
+    fields = _authority("alpha").to_source_record()
+    for key in ("account_id", "pool_id", "provider"):
+        fields.pop(key)
+    rows = {
+        "charlie": {"provider": "synthetic"},
+        "alpha": {"provider": "synthetic", "pool_id": "2"},
+    }
+    initial = save_pool_authority_profiles(
+        {"synthetic": fields}, rows,
+        expected_generation=0, config_path=config_path, state_home=state_home,
+    )
+    assert tuple(item.pool_id for item in initial.authorities) == ("2", "1")
+    updated = save_pool_authority_profiles(
+        {"synthetic": {**fields, "hive_available": False}},
+        {account: {"provider": "synthetic"} for account in rows},
+        expected_generation=1, config_path=config_path, state_home=state_home,
+    )
+    assert tuple(item.pool_id for item in updated.authorities) == ("2", "1")
+    assert all(not item.hive_available for item in updated.authorities)
+    source = parse_pool_authority_source(_source_path(state_home).read_bytes())
+    assert source["authorities"] == [item.to_source_record() for item in updated.authorities]
+    with pytest.raises(ValueError, match="require a profile update"):
+        save_pool_authority_owner(
+            updated.authorities,
+            expected_generation=2, config_path=config_path, state_home=state_home,
+        )
+    assert load_pool_authority_owner(config_path=config_path) == updated
+
+
+def test_owner_recovers_profile_configuration_from_interrupted_publish(tmp_path, monkeypatch):
+    from codex_usage import pool_authority_owner as owner
+
+    config_path = tmp_path / "config" / "config.toml"
+    state_home = tmp_path / "state"
+    save_config(AppConfig(accounts=(_account("alpha", tmp_path),)), config_path)
+    fields = _authority("alpha").to_source_record()
+    for key in ("account_id", "pool_id", "provider"):
+        fields.pop(key)
+
+    def interrupt(*_args):
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(owner, "_save_config_unlocked", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            owner.save_pool_authority_profiles(
+                {"synthetic": fields}, {"alpha": {"provider": "synthetic"}},
+                expected_generation=0, config_path=config_path, state_home=state_home,
+            )
+    assert load_config(config_path).pool_authority.generation == 0
+    owner.recover_pool_authority_pending(config_path=config_path, state_home=state_home)
+    updated = load_config(config_path).pool_authority
+    assert updated.generation == 1
+    assert "[pool_authority.profiles." in (updated.profile_tables or "")
+    assert parse_pool_authority_source(_source_path(state_home).read_bytes())["authorities"] == [
+        updated.authorities[0].to_source_record()
+    ]
+
+
 def test_save_owner_round_trips_canonical_complete_source(tmp_path: Path) -> None:
     config_path = tmp_path / "config" / "config.toml"
     state_home = tmp_path / "state"
