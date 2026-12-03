@@ -1508,7 +1508,8 @@ def test_real_entrypoint_rejects_raw_current_disk_drift_before_pointer(
     """
     from codex_usage import integration_entrypoint, integration_evidence
     from codex_usage.integration_attestation import verify_active_manifest_at
-    from codex_usage.models import AccountUsage
+    from codex_usage.integration_pool_authority import parse_pool_authority_projection
+    from codex_usage.models import AccountUsage, LimitWindow
     from codex_usage.state import save_current_usage
 
     environ, expected_entrypoint, pointer_path = _real_entrypoint_layout_for_process_contract(
@@ -1552,12 +1553,25 @@ def test_real_entrypoint_rejects_raw_current_disk_drift_before_pointer(
         ).encode("ascii")
     )
     authority_source.chmod(0o600)
+    observation = {
+        "account_id": "alpha",
+        "catalog_observed_at": "2026-08-15T10:00:00Z",
+        "catalog_fresh_until": "2026-08-15T10:15:00Z",
+        "catalog_visible": True,
+        "meter_visible": True,
+        "model_id": "gpt-6-sol",
+        "runner_id": "codex_cli",
+        "runner_invocable": True,
+        "supported_in_api": True,
+    }
     original = AccountUsage(
         account_id="alpha",
         label="Alpha",
         captured_at=NOW,
-        backend_configured="direct",
-        backend_used="direct",
+        backend_configured="app-server",
+        backend_used="app-server",
+        weekly=LimitWindow(name="weekly", percent=75.0, duration_seconds=604_800),
+        model_capability_observations=(observation,),
     )
     current_file = save_current_usage(original, current_dir)
 
@@ -1577,6 +1591,16 @@ def test_real_entrypoint_rejects_raw_current_disk_drift_before_pointer(
     )
     assert baseline.exit_code == 0
     old_pointer = pointer_path.read_bytes()
+    generation_id = integration_evidence.parse_pointer(old_pointer).current_generation_id
+    generation = pointer_path.parent / "generations" / generation_id
+    authority_bytes = (generation / "pool-authority-v2.json").read_bytes()
+    authority = parse_pool_authority_projection(authority_bytes)
+    assert authority["pool_authority_schema_version"] == 3
+    assert authority["model_capabilities"]["entries"] == [observation]
+    binding = integration_evidence.parse_binding(
+        (generation / "account-usage-v2.binding.json").read_bytes()
+    )
+    assert binding.pool_authority_sha256 == hashlib.sha256(authority_bytes).hexdigest()
     old_item = current_file.stat()
     old_digest = hashlib.sha256(current_file.read_bytes()).hexdigest()
 

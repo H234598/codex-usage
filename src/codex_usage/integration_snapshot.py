@@ -46,6 +46,7 @@ _MAX_LIMITS_PER_ACCOUNT = 32
 _MAX_TRACKER_EVIDENCE_PER_ACCOUNT = 32
 _MAX_TRACKER_SERIES = _MAX_ACCOUNTS * _MAX_TRACKER_EVIDENCE_PER_ACCOUNT
 _MAX_MODEL_POOLS_PER_ACCOUNT = 32
+_MAX_MODEL_CAPABILITY_OBSERVATIONS = 512
 _MAX_AVAILABILITY_SOURCES_PER_POOL = 32
 _FRESHNESS_SECONDS = 900
 _HISTORY_TIMESTAMP_RESOLUTION = timedelta(milliseconds=1)
@@ -132,6 +133,7 @@ class CurrentSourceRecordBinding:
     state_generation: int
     state_generation_file: SourceFileBinding | None
     has_spark_source_evidence: bool
+    model_capability_observations: tuple[dict[str, object], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -143,6 +145,26 @@ class CurrentSourceSnapshot:
     @property
     def has_spark_source_evidence(self) -> bool:
         return any(record.has_spark_source_evidence for record in self.records)
+
+    def model_capabilities_at(self, issued: datetime) -> dict[str, object] | None:
+        entries = []
+        for record in self.records:
+            for entry in record.model_capability_observations:
+                observed = datetime.fromisoformat(
+                    _canonical_timestamp(entry.get("catalog_observed_at"))
+                )
+                fresh = datetime.fromisoformat(
+                    _canonical_timestamp(entry.get("catalog_fresh_until"))
+                )
+                if observed > issued or fresh - observed != timedelta(
+                    seconds=_FRESHNESS_SECONDS
+                ):
+                    raise IntegrationInvalidSource()
+                if issued < fresh:
+                    entries.append(entry)
+        if not entries:
+            return None
+        return {"capability_schema_version": 1, "entries": entries}
 
     def to_contract(self) -> dict[str, object]:
         return {
@@ -357,8 +379,7 @@ def read_current_usage_records_with_binding(current_dir: Path) -> CurrentSourceS
             raise IntegrationInvalidSource() from None
         if (
             before_file != after_file
-            or _current_payload_has_spark_source_evidence(before_payload)
-            != _current_payload_has_spark_source_evidence(after_payload)
+            or before_payload != after_payload
             or generation != repeated_generation
             or generation_file != repeated_generation_file
             or not isinstance(usage, AccountUsage)
@@ -367,6 +388,7 @@ def read_current_usage_records_with_binding(current_dir: Path) -> CurrentSourceS
             != generation
         ):
             raise IntegrationInvalidSource()
+        source_metadata = _current_payload_object(after_payload)
         records.append(usage)
         bindings.append(
             CurrentSourceRecordBinding(
@@ -375,7 +397,10 @@ def read_current_usage_records_with_binding(current_dir: Path) -> CurrentSourceS
                 state_generation=generation,
                 state_generation_file=generation_file,
                 has_spark_source_evidence=_current_payload_has_spark_source_evidence(
-                    after_payload
+                    source_metadata
+                ),
+                model_capability_observations=_current_model_observations(
+                    source_metadata, usage
                 ),
             )
         )
@@ -420,13 +445,17 @@ def _bound_state_generation(
     return value["generation"], binding
 
 
-def _current_payload_has_spark_source_evidence(payload: bytes) -> bool:
+def _current_payload_object(payload: bytes) -> dict[str, object]:
     try:
         value = loads_strict(payload.decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
         raise ValueError("current source payload is invalid") from None
     if type(value) is not dict:
         raise ValueError("current source payload is invalid")
+    return value
+
+
+def _current_payload_has_spark_source_evidence(value: dict[str, object]) -> bool:
     models = value.get("models")
     if type(models) is not dict:
         return False
@@ -434,6 +463,32 @@ def _current_payload_has_spark_source_evidence(payload: bytes) -> bool:
         type(key) is str and key.casefold() == SPARK_MODEL
         for key in models
     )
+
+
+def _current_model_observations(
+    payload: dict[str, object], usage: AccountUsage
+) -> tuple[dict[str, object], ...]:
+    if "model_capability_observations" not in payload:
+        return ()
+    if (
+        usage.backend_used != "app-server"
+        or usage.status is not AccountStatus.OK
+        or usage.stale
+        or usage.cache_invalidated
+        or usage.fallback_reason is not None
+    ):
+        return ()
+    entries = payload["model_capability_observations"]
+    if (
+        type(entries) is not list
+        or len(entries) > _MAX_MODEL_CAPABILITY_OBSERVATIONS
+        or any(
+            type(entry) is not dict or entry.get("account_id") != usage.account_id
+            for entry in entries
+        )
+    ):
+        raise IntegrationInvalidSource()
+    return tuple(entries)
 
 
 def _is_transient_current_path(path: Path) -> bool:

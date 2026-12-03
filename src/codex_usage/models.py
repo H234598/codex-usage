@@ -331,6 +331,9 @@ class AccountUsage:
     # Internal fetch generation; it prevents an in-flight pre-reconfiguration
     # result from recreating state after the account was reset.
     state_generation: int | None = field(default=None, compare=False, repr=False)
+    model_capability_observations: tuple[dict[str, object], ...] = field(
+        default_factory=tuple, repr=False
+    )
 
     def __post_init__(self) -> None:
         if self.main is not None:

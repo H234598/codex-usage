@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 from dataclasses import replace
@@ -2208,6 +2209,49 @@ def test_current_snapshot_binds_record_and_generation_sidecar(tmp_path):
         ],
         "source_input_binding_schema_version": 1,
     }
+
+
+def test_current_snapshot_keeps_fresh_runner_observations_in_bound_inputs(tmp_path):
+    from codex_usage.integration_snapshot import read_current_usage_records_with_binding
+    from codex_usage.models import AccountUsage
+    from codex_usage.state import save_current_usage
+
+    root = tmp_path / "codex-usage"
+    root.mkdir(mode=0o700)
+    current = root / "current"
+    observation = {
+        "account_id": "alpha",
+        "catalog_observed_at": "2026-08-15T10:00:00Z",
+        "catalog_fresh_until": "2026-08-15T10:15:00Z",
+        "catalog_visible": True,
+        "meter_visible": True,
+        "model_id": "gpt-6-luna",
+        "runner_id": "codex_cli",
+        "runner_invocable": True,
+        "supported_in_api": True,
+    }
+    record = save_current_usage(
+        AccountUsage(
+            account_id="alpha",
+            label="Alpha",
+            captured_at=GENERATED,
+            backend_configured="app-server",
+            backend_used="app-server",
+            weekly=LimitWindow(name="weekly", percent=75.0, duration_seconds=604_800),
+            model_capability_observations=(observation,),
+        ),
+        current,
+    )
+    snapshot = read_current_usage_records_with_binding(current)
+
+    assert snapshot.model_capabilities_at(GENERATED) == {
+        "capability_schema_version": 1,
+        "entries": [observation],
+    }
+    assert snapshot.model_capabilities_at(GENERATED + timedelta(minutes=15)) is None
+    assert snapshot.records[0].current_file.sha256 == hashlib.sha256(
+        record.read_bytes()
+    ).hexdigest()
 
 
 def test_bound_current_snapshot_rejects_same_uid_b_to_a_restore(

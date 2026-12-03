@@ -312,6 +312,8 @@ def _save_usage(
                 usage = merge_current_with_last_success(usage, existing)
         payload = usage.as_dict()
         payload["state_generation"] = usage.state_generation
+        if not preserve_existing_values and usage.model_capability_observations:
+            payload["model_capability_observations"] = usage.model_capability_observations
         text = json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False)
         if len(text.encode("utf-8")) > MAX_SNAPSHOT_BYTES:
             raise ValueError(f"snapshot file too large; max {MAX_SNAPSHOT_BYTES} bytes")

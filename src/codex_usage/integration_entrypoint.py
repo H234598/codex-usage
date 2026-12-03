@@ -311,6 +311,7 @@ def execute(
                     data_home=paths.data_home,
                     verified_active_manifest=second,
                     source_input_contract=source_contract,
+                    model_capabilities=current_source.model_capabilities_at(generated_at),
                     source_input_revalidator=lambda: _revalidate_source_input_contract(
                         paths,
                         generated_at,
