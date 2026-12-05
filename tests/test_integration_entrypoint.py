@@ -1378,13 +1378,22 @@ def test_execute_rejects_clock_with_failing_tzinfo_before_source_read(tmp_path, 
     )
 
 
-def test_execute_exports_tracker_evidence_from_bounded_history_series(tmp_path, monkeypatch):
-    from codex_usage import integration_entrypoint
+@pytest.mark.parametrize("keep_wal", [False, True])
+def test_execute_exports_tracker_evidence_from_bounded_history_series(
+    tmp_path, monkeypatch, keep_wal,
+):
+    import errno
+    from types import SimpleNamespace
+
+    from codex_usage import integration_entrypoint, private_io
     from codex_usage.history import HistoryStore, UsageSample
     from codex_usage.models import AccountUsage, LimitWindow
 
     environ = _environment(tmp_path)
     paths = integration_entrypoint._runtime_paths(environ)
+    monkeypatch.setenv("XDG_STATE_HOME", str(paths.state_home))
+    owner = SimpleNamespace(pw_dir=str(tmp_path))
+    monkeypatch.setattr(private_io, "pwd", SimpleNamespace(getpwuid=lambda _uid: owner))
     now = NOW
     reset_at = now + timedelta(hours=2)
     points = (
@@ -1392,22 +1401,28 @@ def test_execute_exports_tracker_evidence_from_bounded_history_series(tmp_path, 
         (now - timedelta(minutes=15), 20),
         (now, 30),
     )
-    with HistoryStore(paths.history_path) as store:
-        store.record_many(
-            tuple(
-                UsageSample(
-                    account_id="alpha",
-                    pool="main",
-                    window_seconds=18_000,
-                    captured_at=captured_at,
-                    used_percent=used_percent,
-                    reset_at=reset_at,
-                    reset_generation=reset_at.isoformat(),
-                    source="test",
-                )
-                for captured_at, used_percent in points
+    store = HistoryStore(paths.history_path)
+    store.record_many(
+        tuple(
+            UsageSample(
+                account_id="alpha",
+                pool="main",
+                window_seconds=18_000,
+                captured_at=captured_at,
+                used_percent=used_percent,
+                reset_at=reset_at,
+                reset_generation=reset_at.isoformat(),
+                source="test",
             )
+            for captured_at, used_percent in points
         )
+    )
+    if not keep_wal:
+        store.close()
+    suffixes = ("", "-wal", "-shm")
+    files = tuple(Path(f"{paths.history_path}{suffix}") for suffix in suffixes)
+    before = tuple(path.read_bytes() if path.exists() else None for path in files)
+    assert (before[1] is not None) == keep_wal
     usage = AccountUsage(
         account_id="alpha",
         label="Alpha",
@@ -1427,13 +1442,31 @@ def test_execute_exports_tracker_evidence_from_bounded_history_series(tmp_path, 
         lambda *args, **kwargs: None,
     )
 
-    result = integration_entrypoint.execute(
-        ARGV,
-        environ=environ,
-        clock=lambda: now,
-        expected_entrypoint_path=_expected_entrypoint(tmp_path),
-        verifier=lambda *_: _verified_manifest(tmp_path),
-    )
+    real_open = os.open
+
+    def no_source_write(path, flags, *args, **kwargs):
+        if (
+            isinstance(path, (str, Path))
+            and Path(path).is_relative_to(paths.history_path.parent)
+            and (flags & os.O_ACCMODE != os.O_RDONLY or flags & os.O_CREAT)
+        ):
+            raise OSError(errno.EROFS, "read-only history source")
+        return real_open(path, flags, *args, **kwargs)
+
+    try:
+        with monkeypatch.context() as source_mount:
+            source_mount.setattr(os, "open", no_source_write)
+            result = integration_entrypoint.execute(
+                ARGV,
+                environ=environ,
+                clock=lambda: now,
+                expected_entrypoint_path=_expected_entrypoint(tmp_path),
+                verifier=lambda *_: _verified_manifest(tmp_path),
+            )
+        assert tuple(path.read_bytes() if path.exists() else None for path in files) == before
+        assert not tuple(paths.integration_dir.glob(".history-read-*"))
+    finally:
+        store.close()
 
     assert result.exit_code == 0
     document = json.loads(result.stdout)

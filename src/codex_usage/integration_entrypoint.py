@@ -8,6 +8,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from .history import HistoryStore, UsageSample, usage_samples_from_usage
 from .integration_attestation import VerifiedActiveManifest
@@ -259,6 +260,7 @@ def execute(
                     paths.history_path,
                     current_source.usages,
                     generated_at,
+                    scratch_dir=paths.integration_dir,
                 )
                 stage = "source_validation"
                 _reject_spark_source_evidence(current_source, history_source)
@@ -280,6 +282,7 @@ def execute(
                         paths.history_path,
                         repeated_current_source.usages,
                         generated_at,
+                        scratch_dir=paths.integration_dir,
                     )
                 )
                 _reject_spark_source_evidence(
@@ -359,63 +362,68 @@ def _read_current_source_snapshot(current_dir: Path) -> CurrentSourceSnapshot:
     return read_current_usage_records_with_binding(current_dir)
 
 
-def _load_tracker_samples(
-    history_path: Path,
-    usages: tuple,
-    now: datetime,
-) -> dict[tuple[str, str, int], tuple]:
-    samples, _ = _load_tracker_samples_with_binding(history_path, usages, now)
-    return samples
-
-
 def _load_tracker_samples_with_binding(
     history_path: Path,
     usages: tuple,
     now: datetime,
+    *,
+    scratch_dir: Path,
 ) -> tuple[dict[tuple[str, str, int], tuple], HistorySourceBinding]:
-    before_database = _capture_optional_history_file(history_path)
-    if before_database is None:
-        return {}, HistorySourceBinding(None, None, None, (), False)
+    wal_path = Path(f"{history_path}-wal")
+    shm_path = Path(f"{history_path}-shm")
     result: dict[tuple[str, str, int], tuple] = {}
-    with HistoryStore(history_path) as store:
-        spark_source_evidence = store.has_pool_evidence(SPARK_MODEL)
-        for usage in usages:
-            for sample in usage_samples_from_usage(usage):
-                key = (sample.account_id, sample.pool, sample.window_seconds)
-                if key in result:
-                    continue
-                samples = store.samples(
-                    sample.account_id,
-                    pool=sample.pool,
-                    window_seconds=sample.window_seconds,
-                    end=now,
-                )
-                if samples:
-                    result[key] = samples
-    bindings = tuple(
-        _history_series_binding(key, samples)
-        for key, samples in sorted(result.items())
+    # SQLite can need a writable SHM even for a WAL reader. Only its private
+    # copy gets a writable directory. Rebuild SHM from captured DB/WAL bytes.
+    with TemporaryDirectory(prefix=".history-read-", dir=scratch_dir) as work:
+        snapshot = Path(work) / "history.sqlite3"
+        database = _capture_optional_history_file(history_path, snapshot)
+        wal = _capture_optional_history_file(wal_path, Path(f"{snapshot}-wal"))
+        shm = _capture_optional_history_file(shm_path)
+        if database is None:
+            if wal is not None or shm is not None:
+                raise IntegrationEvidenceInvalid()
+            return {}, HistorySourceBinding(None, None, None, (), False)
+        with HistoryStore._read_private_snapshot(snapshot) as store:
+            spark_source_evidence = store.has_pool_evidence(SPARK_MODEL)
+            for usage in usages:
+                for sample in usage_samples_from_usage(usage):
+                    key = (sample.account_id, sample.pool, sample.window_seconds)
+                    if key in result:
+                        continue
+                    samples = store.samples(
+                        sample.account_id,
+                        pool=sample.pool,
+                        window_seconds=sample.window_seconds,
+                        end=now,
+                    )
+                    if samples:
+                        result[key] = samples
+        if (database, wal, shm) != tuple(
+            _capture_optional_history_file(path) for path in (history_path, wal_path, shm_path)
+        ):
+            raise IntegrationEvidenceInvalid()
+    consumed = tuple(
+        _history_series_binding(key, samples) for key, samples in sorted(result.items())
     )
-    after_database = _capture_optional_history_file(history_path)
-    return result, HistorySourceBinding(
-        database=after_database,
-        wal=_capture_optional_history_file(Path(f"{history_path}-wal")),
-        shm=_capture_optional_history_file(Path(f"{history_path}-shm")),
-        consumed_rows=bindings,
-        has_spark_source_evidence=spark_source_evidence,
-    )
+    return result, HistorySourceBinding(database, wal, shm, consumed, spark_source_evidence)
 
 
-def _capture_optional_history_file(path: Path) -> SourceFileBinding | None:
+def _capture_optional_history_file(
+    path: Path, destination: Path | None = None,
+) -> SourceFileBinding | None:
     if not path.exists() and not path.is_symlink():
         return None
     try:
-        _, binding = capture_private_source_file(path, maximum=128 * 1024 * 1024)
-        return binding
+        payload, binding = capture_private_source_file(path, maximum=128 * 1024 * 1024)
     except OSError as exc:
         raise IntegrationUnavailable() from exc
     except ValueError as exc:
         raise IntegrationEvidenceInvalid() from exc
+    if destination is not None:
+        fd = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(payload)
+    return binding
 
 
 def _history_series_binding(
@@ -489,6 +497,7 @@ def _revalidate_source_input_contract(
         paths.history_path,
         current.usages,
         generated_at,
+        scratch_dir=paths.integration_dir,
     )
     _reject_spark_source_evidence(current, history)
     return _source_input_contract(current, history)
