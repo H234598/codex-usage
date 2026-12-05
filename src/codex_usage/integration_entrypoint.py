@@ -234,7 +234,7 @@ def execute(
         paths = _runtime_paths(environ)
         stage = "source_lock"
         with observe_source_lock() as observation, source_lock(
-            paths.current_dir.parent, timeout_seconds=0,
+            paths.current_dir.parent, timeout_seconds=0, create_lock=False,
         ):
             stage = "evidence_lock"
             with evidence_lock_set(

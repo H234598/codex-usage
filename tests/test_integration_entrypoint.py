@@ -246,6 +246,7 @@ def _environment(tmp_path: Path) -> dict[str, str]:
         state_home / "codex-usage/integration",
     ):
         path.chmod(0o700)
+    (data_home / "codex-usage" / ".source-lock-v2").touch(mode=0o600)
     authority_source = (
         state_home
         / "codex-usage"
@@ -572,6 +573,67 @@ def test_execute_rejects_argv_iterator_failure_before_source(tmp_path):
     )
 
     assert result == type(result)(64, b"", b"integration_snapshot_invalid_arguments\n")
+
+
+def test_execute_reuses_read_only_source_lock_exclusively(tmp_path, monkeypatch):
+    """The publisher must work with a read-only source mount and exclude writers."""
+    import errno
+    import fcntl
+
+    from codex_usage import integration_entrypoint
+
+    environ = _environment(tmp_path)
+    lock_path = Path(environ["XDG_DATA_HOME"]) / "codex-usage" / ".source-lock-v2"
+    identity = lock_path.stat()
+    real_open = os.open
+    verified = []
+
+    def no_source_write(path, flags, *args, **kwargs):
+        if path == lock_path and (flags & os.O_ACCMODE != os.O_RDONLY or flags & os.O_CREAT):
+            raise OSError(errno.EROFS, "read-only source mount")
+        return real_open(path, flags, *args, **kwargs)
+
+    def verifier(*_args):
+        contender = real_open(lock_path, os.O_RDONLY)
+        try:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(contender)
+        verified.append(True)
+        raise RuntimeError("stop after verifying the held source lock")
+
+    monkeypatch.setattr(os, "open", no_source_write)
+    result = integration_entrypoint.execute(
+        ["integration-snapshot", "--schema", "2", "--format", "json"],
+        environ=environ,
+        expected_entrypoint_path=_expected_entrypoint(tmp_path),
+        verifier=verifier,
+        clock=lambda: datetime(2026, 8, 15, 10, 5, tzinfo=UTC),
+    )
+
+    assert verified == [True], result.stderr
+    assert result.exit_code == 69
+    assert lock_path.stat().st_ino == identity.st_ino
+    assert lock_path.stat().st_mtime_ns == identity.st_mtime_ns
+
+
+def test_execute_does_not_create_missing_source_lock(tmp_path):
+    from codex_usage import integration_entrypoint
+
+    environ = _environment(tmp_path)
+    lock_path = Path(environ["XDG_DATA_HOME"]) / "codex-usage" / ".source-lock-v2"
+    lock_path.unlink()
+    result = integration_entrypoint.execute(
+        ["integration-snapshot", "--schema", "2", "--format", "json"],
+        environ=environ,
+        expected_entrypoint_path=_expected_entrypoint(tmp_path),
+        verifier=lambda *_: pytest.fail("must not verify or publish without a lock"),
+        clock=lambda: datetime(2026, 8, 15, 10, 5, tzinfo=UTC),
+    )
+
+    assert result.exit_code != 0
+    assert not lock_path.exists()
 
 
 def test_execute_verifies_before_and_after_then_publishes_once(tmp_path, monkeypatch):
@@ -914,7 +976,7 @@ def test_d372_source_lock_result_has_complete_fixed_pair(tmp_path, monkeypatch):
     assert result.stdout == b""
     assert result.stderr == (
         b"integration_snapshot_secure_io_failed\n"
-        b"stage=source_lock exception=OSError operation=lock_create_open errno=read_only_fs\n"
+        b"stage=source_lock exception=OSError operation=lock_existing_open errno=read_only_fs\n"
     )
 
 
