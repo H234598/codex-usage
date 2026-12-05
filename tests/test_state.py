@@ -1439,6 +1439,56 @@ def test_expire_reset_windows_drops_only_expired_cached_values():
     assert expired.error == "cached limit window expired: 5h; refresh required"
 
 
+@pytest.mark.parametrize(
+    ("credits", "allowed", "limit_reached"),
+    (
+        (LimitWindow(name="credits", remaining=74, source="json:credits"), None, None),
+        (LimitWindow(name="credits", source="invalid:credits"), None, None),
+        (LimitWindow(name="credits", source="invalid:credits"), False, True),
+    ),
+    ids=("resetless-balance", "unreadable-optional-credit", "ordinary-explicitly-denied"),
+)
+def test_app_server_cache_preserves_valid_ordinary_observation_without_paid_credit(
+    credits, allowed, limit_reached
+):
+    captured = datetime(2026, 12, 5, 20, 45, tzinfo=UTC)
+    window = LimitWindow(
+        name="weekly",
+        remaining=0 if limit_reached else 72,
+        reset_at=captured + timedelta(days=2),
+    )
+    usage = AccountUsage(
+        account_id="scope-example",
+        label="Scope example",
+        captured_at=captured,
+        status=AccountStatus.OK,
+        weekly=window,
+        credits=credits,
+        main=UsagePool(
+            key="main",
+            display_name="Codex",
+            windows=(window,),
+            allowed=allowed,
+            limit_reached=limit_reached,
+        ),
+        backend_configured="app-server",
+        backend_used="app-server",
+    )
+
+    cached = expire_reset_windows(usage, reference_at=captured + timedelta(seconds=1))
+
+    assert cached.credits is None
+    assert cached.weekly == window
+    assert cached.main == usage.main
+    assert cached.status == AccountStatus.OK
+    assert cached.stale is False
+    assert cached.error is None
+    expired = expire_reset_windows(usage, reference_at=captured + timedelta(days=2))
+    assert expired.credits is None
+    assert expired.stale is True
+    assert expired.status == AccountStatus.PARTIAL
+
+
 def test_expire_reset_windows_drops_expired_credit_value():
     reference_at = datetime(2026, 7, 12, 9, 40, tzinfo=UTC)
     usage = AccountUsage(
