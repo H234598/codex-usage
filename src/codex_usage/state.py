@@ -860,7 +860,21 @@ def expire_reset_windows(
             continue
         models_changed = models_changed or pool_expired
         model_pools += (updated_pool,)
-    core_expired = five_hour_expired or weekly_expired or credits_expired or main_expired
+    # A resetless paid balance cannot be carried forward. The App Server's
+    # independently valid ordinary limits still describe their own observation.
+    optional_credit_expired = (
+        credits_expired
+        and isinstance(usage.credits, LimitWindow)
+        and usage.credits.reset_at is None
+        and usage.backend_used == "app-server"
+        and isinstance(main, UsagePool)
+        and main.key == "main"
+        and main.has_valid_usage
+    )
+    core_expired = (
+        five_hour_expired or weekly_expired or main_expired
+        or (credits_expired and not optional_credit_expired)
+    )
     model_windows_remaining = any(
         isinstance(pool, UsagePool) and bool(pool.windows)
         for pool in model_pools
@@ -883,7 +897,7 @@ def expire_reset_windows(
         and (usage.blocked_until is None or blocked_until_expired)
     )
 
-    if not models_changed and not core_expired and not clear_expired_block:
+    if not (models_changed or core_expired or credits_expired or clear_expired_block):
         return usage
 
     error: str | None
