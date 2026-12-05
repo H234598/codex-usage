@@ -8,6 +8,7 @@ import hashlib
 import importlib.metadata as importlib_metadata
 import json
 import os
+import re
 import secrets
 import selectors
 import shlex
@@ -2042,7 +2043,19 @@ def _service_runtime_binding(
     pyvenv_rows = [line.strip() for line in pyvenv_text.splitlines() if line.strip()]
     if pyvenv_rows.count("include-system-site-packages = false") != 1:
         raise ServiceError("service runtime pyvenv configuration is invalid")
-    version_directory = f"python{sys.version_info.major}.{sys.version_info.minor}"
+    versions = [
+        value.strip()
+        for key, _, value in (row.partition("=") for row in pyvenv_rows)
+        if key.strip().lower() == "version"
+    ]
+    version = (
+        re.fullmatch(r"([0-9]+\.[0-9]+)\.[0-9]+", versions[0])
+        if len(versions) == 1 else None
+    )
+    if version is None:
+        raise ServiceError("service runtime pyvenv version is invalid")
+    # An incumbent and its rollback copy retain the Python ABI that created them.
+    version_directory = f"python{version[1]}"
     site_packages = venv / "lib" / version_directory / "site-packages"
     _private_runtime_directory(site_packages, label="service runtime site-packages")
     metadata_root = f"codex_usage-{EXPECTED_DISTRIBUTION_VERSION}.dist-info"
