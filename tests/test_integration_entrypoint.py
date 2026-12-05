@@ -1383,6 +1383,7 @@ def test_execute_exports_tracker_evidence_from_bounded_history_series(
     tmp_path, monkeypatch, keep_wal,
 ):
     import errno
+    from tempfile import TemporaryDirectory
     from types import SimpleNamespace
 
     from codex_usage import integration_entrypoint, private_io
@@ -1443,6 +1444,18 @@ def test_execute_exports_tracker_evidence_from_bounded_history_series(
     )
 
     real_open = os.open
+    scratch = tmp_path / "history-scratch"
+    scratch.mkdir(mode=0o700)
+    monkeypatch.setattr(
+        integration_entrypoint,
+        "TemporaryDirectory",
+        lambda *, prefix, dir: TemporaryDirectory(prefix=prefix, dir=scratch),
+    )
+    attested_parent = paths.integration_dir.stat().st_ctime_ns
+
+    def verifier(*_args):
+        assert paths.integration_dir.stat().st_ctime_ns == attested_parent
+        return _verified_manifest(tmp_path)
 
     def no_source_write(path, flags, *args, **kwargs):
         if (
@@ -1461,10 +1474,10 @@ def test_execute_exports_tracker_evidence_from_bounded_history_series(
                 environ=environ,
                 clock=lambda: now,
                 expected_entrypoint_path=_expected_entrypoint(tmp_path),
-                verifier=lambda *_: _verified_manifest(tmp_path),
+                verifier=verifier,
             )
         assert tuple(path.read_bytes() if path.exists() else None for path in files) == before
-        assert not tuple(paths.integration_dir.glob(".history-read-*"))
+        assert not tuple(scratch.iterdir())
     finally:
         store.close()
 

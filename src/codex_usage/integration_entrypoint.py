@@ -260,7 +260,6 @@ def execute(
                     paths.history_path,
                     current_source.usages,
                     generated_at,
-                    scratch_dir=paths.integration_dir,
                 )
                 stage = "source_validation"
                 _reject_spark_source_evidence(current_source, history_source)
@@ -282,7 +281,6 @@ def execute(
                         paths.history_path,
                         repeated_current_source.usages,
                         generated_at,
-                        scratch_dir=paths.integration_dir,
                     )
                 )
                 _reject_spark_source_evidence(
@@ -367,13 +365,14 @@ def _load_tracker_samples_with_binding(
     usages: tuple,
     now: datetime,
     *,
-    scratch_dir: Path,
+    scratch_dir: Path | None = None,
 ) -> tuple[dict[tuple[str, str, int], tuple], HistorySourceBinding]:
     wal_path = Path(f"{history_path}-wal")
     shm_path = Path(f"{history_path}-shm")
     result: dict[tuple[str, str, int], tuple] = {}
     # SQLite can need a writable SHM even for a WAL reader. Only its private
-    # copy gets a writable directory. Rebuild SHM from captured DB/WAL bytes.
+    # copy gets a writable directory. The service provides PrivateTmp.
+    # Keep scratch outside the attested integration parent.
     with TemporaryDirectory(prefix=".history-read-", dir=scratch_dir) as work:
         snapshot = Path(work) / "history.sqlite3"
         database = _capture_optional_history_file(history_path, snapshot)
@@ -497,7 +496,6 @@ def _revalidate_source_input_contract(
         paths.history_path,
         current.usages,
         generated_at,
-        scratch_dir=paths.integration_dir,
     )
     _reject_spark_source_evidence(current, history)
     return _source_input_contract(current, history)
