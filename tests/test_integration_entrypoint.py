@@ -1280,7 +1280,9 @@ def test_service_lock_wait_uses_one_budget_without_reaching_publication(tmp_path
     from codex_usage import integration_entrypoint
 
     times = iter((0.0, 0.0, 25.0))
-    monkeypatch.setattr(integration_entrypoint, "time", types.SimpleNamespace(monotonic=lambda: next(times)))
+    monkeypatch.setattr(
+        integration_entrypoint, "time", types.SimpleNamespace(monotonic=lambda: next(times))
+    )
 
     @contextmanager
     def source(root, *, timeout_seconds, create_lock):
