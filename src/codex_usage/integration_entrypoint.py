@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import sys
+import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -39,6 +40,7 @@ from .source_lock import (
 from .usage_limits import SPARK_MODEL
 
 _EXPECTED_ARGV = ("integration-snapshot", "--schema", "2", "--format", "json")
+_PUBLISH_LOCK_GRACE_SECONDS = 30.0
 _ERROR_TOKENS = {
     64: b"integration_snapshot_invalid_arguments\n",
     65: b"integration_snapshot_invalid_source\n",
@@ -218,6 +220,7 @@ def execute(
     clock: Callable[[], datetime],
     expected_entrypoint_path: Path,
     verifier: Callable[[Path, Path, Path], VerifiedActiveManifest],
+    wait_for_transient_locks: bool = False,
 ) -> CommandResult:
     try:
         normalized_argv = tuple(argv)
@@ -233,16 +236,24 @@ def execute(
     observation = None
     try:
         paths = _runtime_paths(environ)
+        # One budget for both acquisitions, before any source read or publication.
+        deadline = time.monotonic() + (
+            _PUBLISH_LOCK_GRACE_SECONDS if wait_for_transient_locks else 0.0
+        )
+
+        def lock_timeout() -> float:
+            return max(0.0, deadline - time.monotonic())
+
         stage = "source_lock"
         with observe_source_lock() as observation, source_lock(
-            paths.current_dir.parent, timeout_seconds=0, create_lock=False,
+            paths.current_dir.parent, timeout_seconds=lock_timeout(), create_lock=False,
         ):
             stage = "evidence_lock"
             with evidence_lock_set(
                 state_home=paths.state_home,
                 release_mode="exclusive",
                 current_mode="exclusive",
-                timeout_seconds=0,
+                timeout_seconds=lock_timeout(),
                 create=False,
             ):
                 stage = "initial_attestation"
@@ -518,6 +529,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         clock=lambda: datetime.now(UTC),
         expected_entrypoint_path=Path(__file__),
         verifier=_default_verifier(),
+        wait_for_transient_locks=True,
     )
     stream = sys.stdout.buffer if result.exit_code == 0 else sys.stderr.buffer
     stream.write(result.stdout if result.exit_code == 0 else result.stderr)

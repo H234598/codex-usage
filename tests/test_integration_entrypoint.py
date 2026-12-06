@@ -53,6 +53,7 @@ def _real_entrypoint_layout_for_process_contract(tmp_path: Path) -> tuple[
 ]:
     """Install an attested, fully real producer release in hermetic test roots."""
     from codex_usage.integration_installer import install_release
+    from codex_usage.source_lock import source_lock
 
     data_home = tmp_path / "data"
     state_home = tmp_path / "state"
@@ -63,6 +64,9 @@ def _real_entrypoint_layout_for_process_contract(tmp_path: Path) -> tuple[
     (data_home / "codex-usage" / "current").mkdir(parents=True, mode=0o700)
     (data_home / "codex-usage").chmod(0o700)
     (data_home / "codex-usage" / "current").chmod(0o700)
+    # In production the Source owner provisions the lock before a read-only publish.
+    with source_lock(data_home / "codex-usage"):
+        pass
     release = install_release(
         source_root=_private_source_copy_for_process_contract(tmp_path),
         state_home=state_home,
@@ -1272,6 +1276,37 @@ def test_execute_maps_busy_lock_to_retryable_error(tmp_path, monkeypatch):
     )
 
 
+def test_service_lock_wait_uses_one_budget_without_reaching_publication(tmp_path, monkeypatch):
+    from codex_usage import integration_entrypoint
+
+    times = iter((0.0, 0.0, 25.0))
+    monkeypatch.setattr(integration_entrypoint, "time", types.SimpleNamespace(monotonic=lambda: next(times)))
+
+    @contextmanager
+    def source(root, *, timeout_seconds, create_lock):
+        assert root == tmp_path / "data" / "codex-usage"
+        assert timeout_seconds == 30.0 and create_lock is False
+        yield
+
+    @contextmanager
+    def evidence(*, timeout_seconds, create, **_kwargs):
+        assert timeout_seconds == 5.0 and create is False
+        raise IntegrationBusy()
+        yield
+
+    monkeypatch.setattr(integration_entrypoint, "source_lock", source)
+    monkeypatch.setattr(integration_entrypoint, "evidence_lock_set", evidence)
+    result = integration_entrypoint.execute(
+        ARGV,
+        environ=_environment(tmp_path),
+        clock=lambda: pytest.fail("no evidence clock before both locks"),
+        expected_entrypoint_path=_expected_entrypoint(tmp_path),
+        verifier=lambda *_: pytest.fail("no attestation or publication after busy lock"),
+        wait_for_transient_locks=True,
+    )
+    assert result == integration_entrypoint.CommandResult(75, b"", b"integration_snapshot_busy\n")
+
+
 @pytest.mark.parametrize(
     "timezone",
     [
@@ -1604,6 +1639,75 @@ def test_real_entrypoint_source_lock_serializes_history_writer_and_fails_closed_
                 process.join(5)
 
 
+def test_service_entrypoint_waits_for_a_short_real_source_lock_collision(
+    tmp_path: Path,
+) -> None:
+    from codex_usage import integration_entrypoint
+    from codex_usage.integration_attestation import verify_active_manifest_at
+
+    environ, expected, pointer = _real_entrypoint_layout_for_process_contract(tmp_path)
+    ctx = multiprocessing.get_context("fork")
+    release, held, attempted = ctx.Event(), ctx.Event(), ctx.Event()
+    writer_result, publication = ctx.Queue(), ctx.Queue()
+
+    def publish() -> None:
+        original_lock = integration_entrypoint.source_lock
+
+        @contextmanager
+        def watch_lock(*args, **kwargs):
+            attempted.set()
+            with original_lock(*args, **kwargs) as binding:
+                yield binding
+
+        def verify(state_home, data_home, _entrypoint):
+            return verify_active_manifest_at(
+                state_home=state_home, data_home=data_home, expected_entrypoint_path=expected
+            )
+
+        os.environ.update(environ)
+        integration_entrypoint.source_lock = watch_lock
+        integration_entrypoint._default_verifier = lambda: verify
+        output, errors = sys.stdout, sys.stderr
+        captured = io.BytesIO()
+        try:
+            sys.stdout = types.SimpleNamespace(buffer=io.BytesIO())
+            sys.stderr = types.SimpleNamespace(buffer=captured)
+            code = integration_entrypoint.main(ARGV)
+        finally:
+            sys.stdout, sys.stderr = output, errors
+        publication.put((code, captured.getvalue()))
+
+    history = Path(environ["XDG_DATA_HOME"]) / "codex-usage" / "usage-history.sqlite3"
+    writer = ctx.Process(
+        target=_write_history_then_hold_source_lock_in_process,
+        args=(str(history), held, release, writer_result),
+    )
+    producer = ctx.Process(target=publish)
+    writer.start()
+    try:
+        assert held.wait(15), "fixture writer did not acquire the real source lock"
+        baseline = pointer.read_bytes() if pointer.exists() else None
+        producer.start()
+        assert attempted.wait(15), "service never attempted the real source lock"
+        with pytest.raises(queue.Empty):
+            publication.get(timeout=0.3)
+        assert (pointer.read_bytes() if pointer.exists() else None) == baseline
+        release.set()
+        _join_process_or_fail(writer, label="short-lived source writer")
+        _join_process_or_fail(producer, label="service publisher")
+        assert writer_result.get(timeout=2) == ("ok", 1)
+        assert publication.get(timeout=2) == (0, b"")
+        assert pointer.is_file() and pointer.read_bytes() != baseline
+    finally:
+        release.set()
+        for process in (writer, producer):
+            if process.pid is not None and process.is_alive():
+                process.join(1)
+            if process.pid is not None and process.is_alive():
+                process.terminate()
+                process.join(5)
+
+
 def test_real_entrypoint_rejects_raw_current_disk_drift_before_pointer(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -1623,6 +1727,8 @@ def test_real_entrypoint_rejects_raw_current_disk_drift_before_pointer(
     environ, expected_entrypoint, pointer_path = _real_entrypoint_layout_for_process_contract(
         tmp_path
     )
+    for key, value in environ.items():
+        monkeypatch.setenv(key, value)
     current_dir = Path(environ["XDG_DATA_HOME"]) / "codex-usage" / "current"
     authority_source = (
         Path(environ["XDG_STATE_HOME"])
