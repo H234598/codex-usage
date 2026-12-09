@@ -17,7 +17,7 @@ import secrets
 import stat
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from .account_lock import state_maintenance_lock
@@ -155,6 +155,7 @@ def quarantine_unconfigured_usage_state(
     data_home: Path | None = None,
     state_home: Path | None = None,
     apply: bool = False,
+    account_ids: tuple[str, ...] | None = None,
 ) -> StateMaintenanceReport:
     """Audit or quarantine only complete state bundles absent from owner inventory.
 
@@ -167,10 +168,29 @@ def quarantine_unconfigured_usage_state(
     """
     if type(apply) is not bool:
         raise ValueError("state maintenance apply must be boolean")
+    if account_ids is not None and (
+        type(account_ids) is not tuple or not account_ids or any(
+            type(account_id) is not str or not _ACCOUNT_ID_RE.fullmatch(account_id)
+            for account_id in account_ids
+        )
+    ):
+        raise ValueError("state maintenance requires valid target account IDs")
     selected_config = _select_config_path(config_path)
     selected_data = _select_data_home(data_home)
     selected_state = _select_state_home(state_home)
     state_root = selected_data / _STATE_ROOT_NAME
+
+    def scan(authority: _AuthoritySnapshot) -> _ScannedArtifacts:
+        if account_ids is not None and set(account_ids).intersection(
+            authority.configured_account_ids
+        ):
+            raise ValueError("state maintenance cannot quarantine a configured account")
+        scanned = _scan_artifacts(state_root, authority.configured_account_ids)
+        if account_ids is None:
+            return scanned
+        return replace(scanned, artifacts=tuple(
+            item for item in scanned.artifacts if item.account_id in account_ids
+        ))
 
     with source_lock(
         state_root,
@@ -180,7 +200,7 @@ def quarantine_unconfigured_usage_state(
         if not apply:
             with _authority_guard(selected_config, selected_state):
                 authority = _load_authority_snapshot(selected_config, selected_state)
-                scanned = _scan_artifacts(state_root, authority.configured_account_ids)
+                scanned = scan(authority)
                 _verify_authority_snapshot(selected_config, selected_state, authority)
                 with _opened_d300_ancestor_chains(
                     scanned.verified_transients
@@ -201,9 +221,7 @@ def quarantine_unconfigured_usage_state(
         # barrier itself.  This keeps a rejected request strictly no-mutation.
         with _authority_guard(selected_config, selected_state):
             preflight_authority = _load_authority_snapshot(selected_config, selected_state)
-            preflight = _scan_artifacts(
-                state_root, preflight_authority.configured_account_ids
-            )
+            preflight = scan(preflight_authority)
             _verify_authority_snapshot(selected_config, selected_state, preflight_authority)
             _verify_artifacts(preflight.artifacts, preflight.verified_transients)
 
@@ -213,7 +231,7 @@ def quarantine_unconfigured_usage_state(
                 authority = _load_authority_snapshot(selected_config, selected_state)
                 _recover_pending_transactions(quarantine_root, authority)
                 _verify_authority_snapshot(selected_config, selected_state, authority)
-                scanned = _scan_artifacts(state_root, authority.configured_account_ids)
+                scanned = scan(authority)
                 _before_quarantine_mutation()
                 _verify_authority_snapshot(selected_config, selected_state, authority)
                 with _opened_d300_ancestor_chains(

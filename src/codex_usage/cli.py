@@ -1049,6 +1049,7 @@ def _build_parser() -> argparse.ArgumentParser:
     mode.add_argument("--dry-run", dest="apply", action="store_false")
     mode.add_argument("--apply", dest="apply", action="store_true")
     quarantine.set_defaults(apply=False)
+    quarantine.add_argument("--account", action="append", dest="account_ids")
     quarantine.add_argument("--format", choices=("table", "json"), default="table")
     quarantine.set_defaults(func=_cmd_state_maintenance)
 
@@ -2962,7 +2963,10 @@ def _cmd_service(args: argparse.Namespace) -> int:
 
 
 def _cmd_state_maintenance(args: argparse.Namespace) -> int:
-    report = quarantine_unconfigured_usage_state(config_path=args.config, apply=args.apply)
+    report = quarantine_unconfigured_usage_state(
+        config_path=args.config, apply=args.apply,
+        account_ids=tuple(args.account_ids) if args.account_ids else None,
+    )
     payload = {
         "applied": report.applied,
         "artifact_count": report.artifact_count,
