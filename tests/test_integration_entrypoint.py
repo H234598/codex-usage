@@ -1416,8 +1416,9 @@ def test_execute_rejects_clock_with_failing_tzinfo_before_source_read(tmp_path, 
 
 
 @pytest.mark.parametrize("keep_wal", [False, True])
+@pytest.mark.parametrize("matching_reset", [False, True])
 def test_execute_exports_tracker_evidence_from_bounded_history_series(
-    tmp_path, monkeypatch, keep_wal,
+    tmp_path, monkeypatch, keep_wal, matching_reset,
 ):
     import errno
     from tempfile import TemporaryDirectory
@@ -1461,12 +1462,13 @@ def test_execute_exports_tracker_evidence_from_bounded_history_series(
     files = tuple(Path(f"{paths.history_path}{suffix}") for suffix in suffixes)
     before = tuple(path.read_bytes() if path.exists() else None for path in files)
     assert (before[1] is not None) == keep_wal
+    current_reset = reset_at if matching_reset else reset_at + timedelta(minutes=2)
     usage = AccountUsage(
         account_id="alpha",
         label="Alpha",
         captured_at=now,
         five_hour=LimitWindow(
-            name="5h", remaining=70, reset_at=reset_at, duration_seconds=18_000
+            name="5h", remaining=70, reset_at=current_reset, duration_seconds=18_000
         ),
     )
     monkeypatch.setattr(
@@ -1521,6 +1523,10 @@ def test_execute_exports_tracker_evidence_from_bounded_history_series(
     assert result.exit_code == 0
     document = json.loads(result.stdout)
     evidence = document["accounts"][0]["tracker_evidence"]
+    assert document["accounts"][0]["limits"][0]["remaining_percent"] == 70
+    if not matching_reset:
+        assert evidence == []
+        return
     assert evidence[0]["pool"] == "main"
     assert evidence[0]["limit_window_seconds"] == 18_000
     assert evidence[0]["sample_count"] == 3

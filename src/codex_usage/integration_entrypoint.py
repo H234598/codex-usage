@@ -25,6 +25,7 @@ from .integration_snapshot import (
     IntegrationSecureIOError,
     IntegrationSnapshotError,
     IntegrationUnavailable,
+    _utc_text,
     build_schema2_document,
     read_current_usage_records_with_binding,
     serialize_schema2_document,
@@ -406,7 +407,11 @@ def _load_tracker_samples_with_binding(
                         window_seconds=sample.window_seconds,
                         end=now,
                     )
-                    if samples:
+                    if (
+                        samples and samples[-1].reset_at is not None
+                        and sample.reset_at is not None
+                        and _utc_text(samples[-1].reset_at) == _utc_text(sample.reset_at)
+                    ):
                         result[key] = samples
         if (database, wal, shm) != tuple(
             _capture_optional_history_file(path) for path in (history_path, wal_path, shm_path)
