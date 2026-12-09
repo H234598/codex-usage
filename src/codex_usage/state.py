@@ -1237,10 +1237,8 @@ def usage_from_dict(payload: dict[str, Any]) -> AccountUsage:
         values_captured_at = None
         if status == AccountStatus.OK:
             status = AccountStatus.PARTIAL
-    if status == AccountStatus.LOGIN_REQUIRED:
-        # An expired login must never retain values that could be mistaken for
-        # a current, attributable limit observation. Transient backend errors
-        # intentionally keep stale values when cache invalidation is false.
+    if status in {AccountStatus.LOGIN_REQUIRED, AccountStatus.API_KEY}:
+        # Neither an expired login nor an API key establishes subscription quota.
         if any(
             value is not None
             for value in (five_hour, weekly, credits, main)
@@ -1339,6 +1337,19 @@ def merge_current_with_last_success(
         raise ValueError("current usage is invalid")
     if last_success is not None and not isinstance(last_success, AccountUsage):
         raise ValueError("last success usage is invalid")
+    if current.status == AccountStatus.API_KEY:
+        return replace(
+            current,
+            five_hour=None,
+            weekly=None,
+            credits=None,
+            main=None,
+            models=(),
+            values_captured_at=None,
+            usage_resets=UsageResetState(None, False, False),
+            stale=True,
+            cache_invalidated=True,
+        )
     if last_success is None:
         return current
     if _can_retain_reset_after_transient_error(current, last_success):

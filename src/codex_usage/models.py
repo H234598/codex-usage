@@ -73,6 +73,7 @@ class AccountStatus(StrEnum):
     PARTIAL = "partial"
     ERROR = "error"
     BLOCKED = "blocked"
+    API_KEY = "api_key"
 
 
 @dataclass(frozen=True)
@@ -370,6 +371,7 @@ class AccountUsage:
         terminal_status = status in {
             AccountStatus.ERROR,
             AccountStatus.LOGIN_REQUIRED,
+            AccountStatus.API_KEY,
         }
         cache_invalidated = (
             self.cache_invalidated if isinstance(self.cache_invalidated, bool) else True
@@ -401,7 +403,7 @@ class AccountUsage:
         )
         serialized_usage_resets = (
             self.usage_resets.as_dict()
-            if isinstance(self.usage_resets, UsageResetState)
+            if status != AccountStatus.API_KEY and isinstance(self.usage_resets, UsageResetState)
             else UsageResetState(None, False, False).as_dict()
         )
         return {

@@ -2224,6 +2224,39 @@ def test_current_snapshot_binds_record_and_generation_sidecar(tmp_path):
     }
 
 
+def test_current_snapshot_accepts_api_accounts_without_exporting_quota(tmp_path):
+    current = tmp_path / "current"
+    _write_current_fixture(current, _usage("subscription"))
+    api_path = current / "api.json"
+    api_payload = _usage("api").as_dict()
+    api_payload.update(
+        status="api_key",
+        state_generation=0,
+        api_credit_balance=12.75,
+        usage_resets={"available": 3, "known": True, "redeem_capability": False},
+    )
+    write_private_text(api_path, json.dumps(api_payload), label="synthetic API state")
+
+    snapshot = snapshot_module.read_current_usage_records_with_binding(current)
+
+    assert [record.account_id for record in snapshot.records] == ["api", "subscription"]
+    api, subscription = snapshot.usages
+    assert api.status.value == "api_key"
+    assert api.cache_invalidated
+    assert api.main is None and api.credits is None and api.models == ()
+    assert not api.usage_resets.known
+    assert subscription.status == AccountStatus.OK
+    exported = snapshot_module.serialize_schema2_document(
+        snapshot_module.build_schema2_document(snapshot.usages, generated_at=GENERATED)
+    )
+    api_export, subscription_export = json.loads(exported)["accounts"]
+    assert api_export["status"] == "error"
+    assert api_export["limits"] == []
+    assert api_export["tracker_evidence"] == []
+    assert b"api_credit_balance" not in exported
+    assert subscription_export["limits"][0]["remaining_percent"] == 75.0
+
+
 def test_current_snapshot_keeps_fresh_runner_observations_in_bound_inputs(tmp_path):
     from codex_usage.integration_snapshot import read_current_usage_records_with_binding
     from codex_usage.models import AccountUsage

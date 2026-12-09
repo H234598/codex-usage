@@ -1527,6 +1527,76 @@ def test_execute_exports_tracker_evidence_from_bounded_history_series(
     assert evidence[0]["coverage"] == "complete"
 
 
+def test_real_entrypoint_publishes_mixed_accounts_without_authorizing_api_quota(tmp_path):
+    from codex_usage import integration_entrypoint
+    from codex_usage.integration_attestation import verify_active_manifest_at
+    from codex_usage.integration_evidence import read_current_generation_bundle
+    from codex_usage.integration_pool_authority import serialize_pool_authority_source
+    from codex_usage.models import AccountUsage, LimitWindow
+    from codex_usage.private_io import write_private_text
+
+    environ, entrypoint, pointer = _real_entrypoint_layout_for_process_contract(tmp_path)
+    state_home = Path(environ["XDG_STATE_HOME"])
+    data_home = Path(environ["XDG_DATA_HOME"])
+    current = data_home / "codex-usage/current"
+    for account in ("api", "subscription"):
+        payload = AccountUsage(
+            account_id=account,
+            label=account,
+            captured_at=NOW,
+            five_hour=LimitWindow(name="5h", remaining=75, duration_seconds=18_000),
+            backend_configured="app-server",
+            backend_used="app-server",
+        ).as_dict()
+        payload["state_generation"] = 0
+        if account == "api":
+            payload.update(status="api_key", cache_invalidated=True, api_credit_balance=12.75)
+        write_private_text(
+            current / f"{account}.json", json.dumps(payload), label="synthetic state",
+        )
+
+    fixture = Path(__file__).parent / "fixtures/pool_authority_v2/source-v2-positive.json"
+    source = json.loads(fixture.read_bytes())
+    [authority] = source["authorities"]
+    source["authorities"] = [
+        dict(authority, account_id=account, allowed_model_families=["sol"])
+        for account in ("api", "subscription")
+    ]
+    write_private_text(
+        pointer.with_name("pool-authority-source-v2.json"),
+        serialize_pool_authority_source(source).decode("utf-8"),
+        label="synthetic authority",
+    )
+
+    result = integration_entrypoint.execute(
+        ARGV,
+        environ=environ,
+        clock=lambda: NOW,
+        expected_entrypoint_path=entrypoint,
+        verifier=lambda state, data, path: verify_active_manifest_at(
+            state_home=state, data_home=data, expected_entrypoint_path=path,
+        ),
+    )
+
+    assert result.exit_code == 0, result.stderr
+    assert pointer.is_file()
+    api, subscription = json.loads(result.stdout)["accounts"]
+    assert api["status"] == "error"
+    assert api["limits"] == [] and api["tracker_evidence"] == []
+    assert subscription["limits"][0]["remaining_percent"] == 75
+    bundle, outcome = read_current_generation_bundle(
+        state_home=state_home, data_home=data_home, expected_entrypoint_path=entrypoint, now=NOW,
+    )
+    assert bundle is not None, outcome
+    api_authority, subscription_authority = bundle.pool_authority["authorities"]
+    assert api_authority["account_id"] == "api"
+    assert api_authority["hive_available"] is False
+    assert api_authority["persistent_leadership_eligible"] is False
+    assert api_authority["long_running_leadership_eligible"] is False
+    assert subscription_authority["account_id"] == "subscription"
+    assert subscription_authority["hive_available"] is True
+
+
 def test_real_entrypoint_source_lock_serializes_history_writer_and_fails_closed_prelock(
     tmp_path: Path,
 ) -> None:

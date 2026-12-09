@@ -576,7 +576,7 @@ def _pool_windows(pool: UsagePool) -> list[dict[str, object]]:
 def _status_text(status: AccountStatus) -> str:
     if not isinstance(status, AccountStatus):
         _invalid()
-    if status == AccountStatus.BLOCKED:
+    if status.value in {"blocked", "api_key"}:
         return "error"
     if status.value not in {"ok", "partial", "error", "login_required"}:
         _invalid()

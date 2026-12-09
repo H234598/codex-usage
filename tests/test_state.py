@@ -4098,6 +4098,27 @@ def test_login_required_merge_clears_credit_window():
     assert merged.stale is True
 
 
+def test_api_account_never_restores_subscription_values():
+    subscription = AccountUsage(
+        account_id="work",
+        label="Work",
+        captured_at=datetime(2026, 8, 15, 10, tzinfo=UTC),
+        five_hour=LimitWindow(name="5h", remaining=75),
+        credits=LimitWindow(name="credits", remaining=35),
+        usage_resets=UsageResetState(2, True, False),
+    )
+    current = replace(subscription, status=AccountStatus.API_KEY)
+    merged = merge_current_with_last_success(current, subscription)
+
+    assert merged.status == AccountStatus.API_KEY
+    assert merged.main is None and merged.five_hour is None and merged.credits is None
+    assert merged.cache_invalidated and not merged.usage_resets.known
+    for payload in (current.as_dict(), merged.as_dict()):
+        assert payload["status"] == "api_key"
+        assert payload["five_hour"] is None and payload["credits"] is None
+        assert payload["usage_resets"]["known"] is False
+
+
 def test_transient_authenticated_error_retains_only_known_reset_count():
     captured = datetime(2026, 6, 8, 4, 20, tzinfo=ZoneInfo("Europe/Berlin"))
     current = AccountUsage(
