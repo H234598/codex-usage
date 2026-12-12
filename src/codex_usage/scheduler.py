@@ -19,6 +19,7 @@ from .app_server import HIVE_PROBE_MODELS, AppServerUnavailableError, fetch_acco
 from .config import MAX_CONFIG_ACCOUNTS, AppConfig
 from .direct import (
     DirectAuthError,
+    _auth_is_api_key_only,
     _normalized_plan_type,
     auth_identity_changed,
     auth_identity_for_account,
@@ -151,9 +152,14 @@ def fetch_all(
     # only one row from a configuration that contains a shared user identity.
     configured_accounts = _bounded_account_list(config.accounts)
     identity_scope = account_list if auth_json_path is not None else configured_accounts
+    api_key_only_accounts = frozenset(
+        account.id for account in identity_scope
+        if hive_model_probe is not None and _auth_is_api_key_only(account)
+    )
     ambiguous_direct_accounts = _ambiguous_direct_accounts(
-        identity_scope,
+        [account for account in identity_scope if account.id not in api_key_only_accounts],
         auth_json_path=auth_json_path,
+        require_resolved_auth=hive_model_probe is not None,
     )
     unattributed_direct_accounts = (
         _unattributed_direct_accounts(identity_scope)
@@ -165,7 +171,10 @@ def fetch_all(
         auth_json_path=auth_json_path,
     )
     if hive_model_probe is not None and account_list[0].id in (
-        ambiguous_direct_accounts | unattributed_direct_accounts | shared_direct_auth_accounts
+        ambiguous_direct_accounts
+        | unattributed_direct_accounts
+        | shared_direct_auth_accounts
+        | api_key_only_accounts
     ):
         raise ValueError("Hive model evidence requires an unambiguous account identity")
     serial_fetch_required = _serial_fetch_required(
@@ -328,6 +337,7 @@ def _ambiguous_direct_accounts(
     accounts: list[Account],
     *,
     auth_json_path: Path | None = None,
+    require_resolved_auth: bool = False,
 ) -> frozenset[str]:
     ambiguous = set(_shared_direct_auth_accounts(accounts, auth_json_path=auth_json_path))
     if auth_json_path is None and _unattributed_direct_accounts(accounts):
@@ -355,9 +365,16 @@ def _ambiguous_direct_accounts(
             plan_type = None
         identities.append((account.id, user_id, account_id, plan_type))
     identity_account_ids = {account_id for account_id, *_ in identities}
-    unidentified_account_ids = (
-        configured_auth_account_ids - identity_account_ids - identity_lookup_failed
-    )
+    unidentified_account_ids = configured_auth_account_ids - identity_account_ids
+    if require_resolved_auth:
+        ambiguous.update(unidentified_account_ids)
+        if any(
+            account.backend in AUTHENTICATED_BACKENDS and not account.auth_json_path
+            for account in accounts
+        ):
+            ambiguous.update(configured_auth_account_ids)
+    else:
+        unidentified_account_ids -= identity_lookup_failed
     if len(configured_auth_account_ids) > 1 and unidentified_account_ids:
         # An opaque, identity-less auth file cannot prove which backend account
         # a direct response belongs to when multiple auth accounts are loaded.
