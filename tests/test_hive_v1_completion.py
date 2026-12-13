@@ -1,4 +1,5 @@
 import json
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from types import SimpleNamespace
@@ -98,11 +99,17 @@ def test_import_updates_only_the_current_model_evidence_for_matching_account(mon
         backend_used="app-server",
         backend_configured="app-server",
         backend_account_id=ACCOUNT,
+        backend_user_id="same-user",
     )
     save_current_usage(current)
     before = load_current_usage(account.id)
 
     monkeypatch.setattr(hive, "auth_identity_for_account", lambda _: ("same-user", "other"))
+    with pytest.raises(hive.HiveV1CompletionError):
+        hive.import_hive_v1_completion(account, APPROVED, RELEASE)
+    assert load_current_usage(account.id) == before
+
+    monkeypatch.setattr(hive, "auth_identity_for_account", lambda _: ("different-user", ACCOUNT))
     with pytest.raises(hive.HiveV1CompletionError):
         hive.import_hive_v1_completion(account, APPROVED, RELEASE)
     assert load_current_usage(account.id) == before
@@ -132,3 +139,10 @@ def test_import_updates_only_the_current_model_evidence_for_matching_account(mon
     }
     assert not hive.import_hive_v1_completion(account, APPROVED, RELEASE)
     assert snapshot.model_capabilities_at(now + timedelta(minutes=15)) is None
+
+    refreshed = replace(current, captured_at=now, model_capability_catalog=())
+    save_current_usage(refreshed)
+    assert not load_current_usage(account.id).model_capability_observations
+    with pytest.raises(hive.HiveV1CompletionError, match="neuerer GPT1-Kontostand"):
+        hive.import_hive_v1_completion(account, APPROVED, RELEASE)
+    assert not load_current_usage(account.id).model_capability_observations

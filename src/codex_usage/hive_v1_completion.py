@@ -182,13 +182,14 @@ def import_hive_v1_completion(account: Account, approved_sha256: str, release_sh
         current = load_current_usage(_ACCOUNT)
         now = datetime.now(UTC)
         try:
-            _, account_id = auth_identity_for_account(account)
+            user_id, account_id = auth_identity_for_account(account)
             if (
                 not account_id
                 or sha256(account_id.encode("ascii")).hexdigest()
                 != completion.backend_account_sha256
                 or current is None
                 or current.backend_account_id != account_id
+                or (user_id and current.backend_user_id and current.backend_user_id != user_id)
                 or not _can_carry_model_observations(current)
                 or _main_pool_denied(current)
                 or not now - _TTL < current.captured_at <= now
@@ -210,6 +211,12 @@ def import_hive_v1_completion(account: Account, approved_sha256: str, release_sh
             observed = _optional_datetime(previous.get("catalog_observed_at"))
             if observed is not None and observed >= completion.observed_at:
                 return False
+        # A newer ordinary refresh could have removed a previously imported Sol
+        # observation after evidence of catalog drift or a failed model probe.
+        if current.captured_at > completion.observed_at:
+            raise HiveV1CompletionError(
+                "Seit dem Hive-Abschluss liegt ein neuerer GPT1-Kontostand vor."
+            )
         observations[model_key] = {
             "account_id": _ACCOUNT,
             "model_id": _MODEL,
