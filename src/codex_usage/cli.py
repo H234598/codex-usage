@@ -701,6 +701,13 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     once.set_defaults(func=_cmd_once)
 
+    hive_import = sub.add_parser(
+        "import-hive-v1-completion", help="Den bestätigten GPT1-Hive-Start übernehmen"
+    )
+    hive_import.add_argument("--approved-sha256", required=True)
+    hive_import.add_argument("--release-sha256", required=True)
+    hive_import.set_defaults(func=_cmd_import_hive_v1_completion)
+
     watch_cmd = sub.add_parser("watch", help="Alle 5 Minuten fortlaufend auslesen")
     watch_cmd.add_argument("--account", action="append", dest="account_ids")
     watch_cmd.add_argument("--format", choices=("table", "json"), default="table")
@@ -2536,6 +2543,17 @@ def _cmd_once(args: argparse.Namespace) -> int:
         print("Kein Hive-Modellnachweis erfasst.", file=sys.stderr)
         return 2
     return 0 if _all_usage_results_valid(usages, (account.id for account in accounts)) else 2
+
+
+def _cmd_import_hive_v1_completion(args: argparse.Namespace) -> int:
+    from .hive_v1_completion import import_hive_v1_completion
+
+    account = resolve_account(load_config(args.config), "GPT1")
+    if import_hive_v1_completion(account, args.approved_sha256, args.release_sha256):
+        print("GPT1-Modellnachweis übernommen.")
+    else:
+        print("Ein mindestens gleich aktueller GPT1-Modellnachweis liegt vor.")
+    return 0
 
 
 def _cmd_watch(args: argparse.Namespace) -> int:
