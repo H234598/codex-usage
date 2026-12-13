@@ -992,6 +992,17 @@ def test_auth_migration_rollback_rejects_insecure_target(tmp_path):
         rollback_auth_migration(manifest)
 
 
+def _fail_following_stat_for(patch, source):
+    original_stat = Path.stat
+
+    def stat(path, *, follow_symlinks=True):
+        if path == source and follow_symlinks:
+            raise OSError("source stat failed")
+        return original_stat(path, follow_symlinks=follow_symlinks)
+
+    patch.setattr(Path, "stat", stat)
+
+
 def test_auth_migration_private_helpers_cover_source_classification(tmp_path, monkeypatch):
     target = tmp_path / "profile" / "codex-home" / "auth.json"
     target.parent.mkdir(parents=True)
@@ -1011,12 +1022,10 @@ def test_auth_migration_private_helpers_cover_source_classification(tmp_path, mo
     target.symlink_to(source)
     assert profile_migration._classify_source(source, target)[0] == "conflict"
 
-    monkeypatch.setattr(
-        Path,
-        "stat",
-        lambda _path: (_ for _ in ()).throw(OSError("stat failed")),
-    )
-    assert "cannot be inspected" in profile_migration._classify_source(source, source)[1]
+    with monkeypatch.context() as patch:
+        _fail_following_stat_for(patch, source)
+        result = profile_migration._classify_source(source, source)
+    assert result == ("conflict", "canonical auth target cannot be inspected")
 
 
 def test_auth_migration_private_helpers_reject_nonprivate_source(tmp_path):
@@ -1191,19 +1200,16 @@ def test_auth_migration_classify_maps_source_stat_error(tmp_path, monkeypatch):
     source.write_text("{}", encoding="utf-8")
     source.chmod(0o600)
     target = tmp_path / "profile" / "codex-home" / "auth.json"
-    original_stat = Path.stat
+    original_is_file = Path.is_file
 
-    def fail_source_stat(path, *args, **kwargs):
-        if path == source:
-            raise OSError("source stat failed")
-        return original_stat(path, *args, **kwargs)
+    def is_file(path, *args, **kwargs):
+        return path == source or original_is_file(path, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "stat", fail_source_stat)
-
-    assert profile_migration._classify_source(source, target) == (
-        "conflict",
-        "auth source cannot be inspected",
-    )
+    with monkeypatch.context() as patch:
+        _fail_following_stat_for(patch, source)
+        patch.setattr(Path, "is_file", is_file)
+        result = profile_migration._classify_source(source, target)
+    assert result == ("conflict", "auth source cannot be inspected")
 
 
 def test_auth_migration_cleanup_helpers_cover_races(tmp_path, monkeypatch):
