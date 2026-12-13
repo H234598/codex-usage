@@ -37,9 +37,7 @@ jobs:
       - name: Install system test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            bubblewrap cinnamon-common gir1.2-gtk-3.0 gir1.2-xapp-1.0 \
-            python3-gi python3-gi-cairo xauth xvfb
+          sudo apt-get install -y --no-install-recommends bubblewrap cinnamon xauth xvfb
       - name: Test
         env:
           PYTHONPATH: /usr/lib/python3/dist-packages
