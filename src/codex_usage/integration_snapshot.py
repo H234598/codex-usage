@@ -56,7 +56,7 @@ _WINDOW_NAME_SECONDS = {
     "30d": 2_592_000,
 }
 _WINDOW_SECONDS_NAME = {seconds: name for name, seconds in _WINDOW_NAME_SECONDS.items()}
-_SCHEMA_STATUSES = frozenset(("ok", "partial", "error", "login_required", "unknown"))
+_SCHEMA_STATUSES = frozenset(("ok", "partial", "error", "login_required", "unknown", "api_key"))
 _SECRET_NAMES = frozenset(
     (
         "token",
@@ -576,9 +576,9 @@ def _pool_windows(pool: UsagePool) -> list[dict[str, object]]:
 def _status_text(status: AccountStatus) -> str:
     if not isinstance(status, AccountStatus):
         _invalid()
-    if status.value in {"blocked", "api_key"}:
+    if status is AccountStatus.BLOCKED:
         return "error"
-    if status.value not in {"ok", "partial", "error", "login_required"}:
+    if status.value not in _SCHEMA_STATUSES:
         _invalid()
     return status.value
 

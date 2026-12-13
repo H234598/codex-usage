@@ -2250,7 +2250,7 @@ def test_current_snapshot_accepts_api_accounts_without_exporting_quota(tmp_path)
         snapshot_module.build_schema2_document(snapshot.usages, generated_at=GENERATED)
     )
     api_export, subscription_export = json.loads(exported)["accounts"]
-    assert api_export["status"] == "error"
+    assert api_export["status"] == "api_key"
     assert api_export["limits"] == []
     assert api_export["tracker_evidence"] == []
     assert b"api_credit_balance" not in exported

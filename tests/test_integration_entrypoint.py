@@ -1587,7 +1587,7 @@ def test_real_entrypoint_publishes_mixed_accounts_without_authorizing_api_quota(
     assert result.exit_code == 0, result.stderr
     assert pointer.is_file()
     api, subscription = json.loads(result.stdout)["accounts"]
-    assert api["status"] == "error"
+    assert api["status"] == "api_key"
     assert api["limits"] == [] and api["tracker_evidence"] == []
     assert subscription["limits"][0]["remaining_percent"] == 75
     bundle, outcome = read_current_generation_bundle(
