@@ -41,4 +41,7 @@ jobs:
       - name: Test
         env:
           PYTHONPATH: /usr/lib/python3/dist-packages
-        run: xvfb-run -a python -m pytest
+        run: |
+          install -d -m 0700 "$HOME/.local" "$HOME/.local/state" \
+            "$HOME/.local/state/codex-usage" "$HOME/.local/state/codex-usage/locks"
+          xvfb-run -a python -m pytest
