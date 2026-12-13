@@ -14,36 +14,37 @@ concurrency:
 jobs:
   test:
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 60
     env:
       PIP_DISABLE_PIP_VERSION_CHECK: "1"
       PYTHONSAFEPATH: "1"
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.12"
-          cache: pip
+      - name: Install system test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            apparmor-profiles bubblewrap cinnamon python3-venv xauth xvfb
+          sudo apparmor_parser -r /usr/share/apparmor/extra-profiles/bwrap-userns-restrict
+          /usr/bin/python3 -m venv "$RUNNER_TEMP/codex-usage-ci"
+          printf '%s\n' "$RUNNER_TEMP/codex-usage-ci/bin" >> "$GITHUB_PATH"
       - name: Install
         run: python -m pip install -e ".[dev]"
       - name: Dependency sanity
-        run: python -m pip check
+        run: |
+          python -m pip check
+          python -c 'from codex_usage.service import _require_system_python_for_service_runtime; _require_system_python_for_service_runtime()'
       - name: Lint
         run: python -m ruff check .
       - name: Applet syntax
         run: node --check files/codex-usage@H234598/applet.js
       - name: Applet runtime harness
         run: node --test tests/applet_runtime.test.js
-      - name: Install system test dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            apparmor-profiles bubblewrap cinnamon xauth xvfb
-          sudo apparmor_parser -r /usr/share/apparmor/extra-profiles/bwrap-userns-restrict
       - name: Test
         env:
           PYTHONPATH: /usr/lib/python3/dist-packages
         run: |
+          chmod 0700 "$HOME"
           install -d -m 0700 "$HOME/.local" "$HOME/.local/state" \
             "$HOME/.local/state/codex-usage" "$HOME/.local/state/codex-usage/locks"
           xvfb-run -a python -m pytest
