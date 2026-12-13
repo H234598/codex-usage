@@ -37,7 +37,9 @@ jobs:
       - name: Install system test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends bubblewrap cinnamon xauth xvfb
+          sudo apt-get install -y --no-install-recommends \
+            apparmor-profiles bubblewrap cinnamon xauth xvfb
+          sudo apparmor_parser -r /usr/share/apparmor/extra-profiles/bwrap-userns-restrict
       - name: Test
         env:
           PYTHONPATH: /usr/lib/python3/dist-packages
