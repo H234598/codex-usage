@@ -116,6 +116,37 @@ def test_root_account_mismatch_does_not_claim_or_probe(ready_quota, monkeypatch)
     assert not (root / "hive-start-evidence").exists()
 
 
+def test_fresh_proof_for_a_changed_account_is_rejected(ready_quota, monkeypatch):
+    config, state, _ = ready_quota
+
+    def fetch(*_args, **_kwargs):
+        state["current"] = replace(
+            _with_proof(state["current"]), backend_account_id="changed-account"
+        )
+        monkeypatch.setattr(
+            evidence, "auth_identity_for_account", lambda _: ("synthetic-user", "changed-account")
+        )
+
+    monkeypatch.setattr(evidence, "fetch_all", fetch)
+    assert evidence.prepare_hive_start_evidence(
+        config, REQUEST, backend_account_sha256=evidence.sha256(b"synthetic-account").hexdigest()
+    ) == "account_mismatch"
+
+
+def test_verify_only_requires_a_matching_proof_without_probing(ready_quota, monkeypatch):
+    config, state, root = ready_quota
+    expected_account = evidence.sha256(b"synthetic-account").hexdigest()
+    monkeypatch.setattr(evidence, "fetch_all", lambda *args, **kwargs: pytest.fail("paid probe"))
+    options = {"backend_account_sha256": expected_account, "verify_only": True}
+    assert evidence.prepare_hive_start_evidence(config, REQUEST, **options) == "proof_unavailable"
+    assert not (root / "hive-start-evidence").exists()
+    state["current"] = _with_proof(state["current"])
+    assert evidence.prepare_hive_start_evidence(config, REQUEST, **options) == "reused"
+    assert evidence.prepare_hive_start_evidence(
+        config, REQUEST, backend_account_sha256="b" * 64, verify_only=True
+    ) == "account_mismatch"
+
+
 def test_reused_observation_never_turns_into_a_retry_charge(ready_quota, monkeypatch):
     config, state, _ = ready_quota
     original = state["current"]
@@ -161,13 +192,14 @@ def test_cli_exposes_the_explicit_start_request(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(cli, "load_config", lambda _: config)
     monkeypatch.setattr(
         evidence, "prepare_hive_start_evidence",
-        lambda candidate, request, *, model_id, backend_account_sha256: (
+        lambda candidate, request, *, model_id, backend_account_sha256, verify_only: (
             "reused"
             if (
                 candidate is config
                 and request == REQUEST
                 and model_id == "gpt-6.2-sol"
                 and backend_account_sha256 == "c" * 64
+                and verify_only
             )
             else ""
         ),
@@ -176,6 +208,7 @@ def test_cli_exposes_the_explicit_start_request(tmp_path, monkeypatch, capsys):
         [
             "prepare-hive-start-evidence", "--request-id", REQUEST,
             "--model", "gpt-6.2-sol", "--backend-account-sha256", "c" * 64,
+            "--verify-only",
         ]
     ) == 0
     assert capsys.readouterr().out == '{"status": "reused"}\n'

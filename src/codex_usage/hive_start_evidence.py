@@ -91,12 +91,20 @@ def _has_live_proof(usage: AccountUsage | None, now: datetime, model_id: str) ->
     return False
 
 
+def _matches_backend_account(usage: AccountUsage, approved_sha256: str | None) -> bool:
+    return approved_sha256 is None or (
+        usage.backend_account_id is not None
+        and sha256(usage.backend_account_id.encode()).hexdigest() == approved_sha256
+    )
+
+
 def prepare_hive_start_evidence(
     config: AppConfig,
     request_id: str,
     *,
     model_id: str | None = None,
     backend_account_sha256: str | None = None,
+    verify_only: bool = False,
 ) -> str:
     """Run at most one probe for the start owner's durable request identifier."""
     if type(request_id) is not str or not _REQUEST_ID.fullmatch(request_id):
@@ -118,11 +126,11 @@ def prepare_hive_start_evidence(
         usage = _eligible_usage(account, now)
         if usage is None:
             return "quota_unavailable"
-        if backend_account_sha256 is not None and (
-            sha256(usage.backend_account_id.encode()).hexdigest() != backend_account_sha256
-        ):
+        if not _matches_backend_account(usage, backend_account_sha256):
             return "account_mismatch"
         reusable = _has_live_proof(usage, now, model_id)
+        if verify_only and not reusable:
+            return "proof_unavailable"
         ensure_private_directory(directory, label="Hive start evidence directory")
         try:
             marker.lstat()
@@ -146,4 +154,6 @@ def prepare_hive_start_evidence(
         )
         refreshed_at = datetime.now(UTC)
         refreshed = _eligible_usage(account, refreshed_at)
+        if refreshed is not None and not _matches_backend_account(refreshed, backend_account_sha256):
+            return "account_mismatch"
         return "observed" if _has_live_proof(refreshed, refreshed_at, model_id) else "unattested"
