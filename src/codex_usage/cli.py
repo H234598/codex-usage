@@ -373,6 +373,7 @@ KNOWN_COMMANDS = {
     "masterjet",
     "google",
     "once",
+    "prepare-hive-start-evidence",
     "watch",
     "watchdog",
     "policy",
@@ -700,6 +701,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Einen kurzen Modellnachweis auf genau einem App-Server-Konto erfassen",
     )
     once.set_defaults(func=_cmd_once)
+
+    hive_prepare = sub.add_parser(
+        "prepare-hive-start-evidence", help="Modellnachweis für einen GPT1/Sol-Start sichern"
+    )
+    hive_prepare.add_argument("--request-id", required=True)
+    hive_prepare.set_defaults(func=_cmd_prepare_hive_start_evidence)
 
     hive_import = sub.add_parser(
         "import-hive-v1-completion", help="Den bestätigten GPT1-Hive-Start übernehmen"
@@ -2543,6 +2550,14 @@ def _cmd_once(args: argparse.Namespace) -> int:
         print("Kein Hive-Modellnachweis erfasst.", file=sys.stderr)
         return 2
     return 0 if _all_usage_results_valid(usages, (account.id for account in accounts)) else 2
+
+
+def _cmd_prepare_hive_start_evidence(args: argparse.Namespace) -> int:
+    from .hive_start_evidence import prepare_hive_start_evidence
+
+    status = prepare_hive_start_evidence(load_config(args.config), args.request_id)
+    print(json.dumps({"status": status}))
+    return 0 if status in {"observed", "reused"} else 2
 
 
 def _cmd_import_hive_v1_completion(args: argparse.Namespace) -> int:

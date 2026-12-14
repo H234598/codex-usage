@@ -1,0 +1,132 @@
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from threading import Barrier
+
+import pytest
+
+from codex_usage import hive_start_evidence as evidence
+from codex_usage.cli import main
+from codex_usage.config import AppConfig
+from codex_usage.models import Account, AccountUsage, LimitWindow
+
+REQUEST = "a" * 32
+
+
+@pytest.fixture
+def ready_quota(tmp_path, monkeypatch):
+    now = datetime.now(UTC)
+    account = Account("GPT1", "GPT1", "/unused", backend="app-server")
+    quota = AccountUsage(
+        account_id=account.id,
+        label=account.label,
+        captured_at=now,
+        weekly=LimitWindow("weekly", percent=20.0, reset_at=now + timedelta(days=1)),
+        backend_used="app-server",
+        backend_configured="app-server",
+        backend_account_id="synthetic-account",
+        backend_user_id="synthetic-user",
+        state_generation=0,
+    )
+    storage = {"current": quota}
+    monkeypatch.setattr(evidence, "default_state_dir", lambda: tmp_path)
+    monkeypatch.setattr(evidence, "load_state_generation", lambda _: 0)
+    monkeypatch.setattr(evidence, "load_current_usage", lambda _: storage["current"])
+    monkeypatch.setattr(
+        evidence, "auth_identity_for_account", lambda _: ("synthetic-user", "synthetic-account")
+    )
+    return AppConfig(accounts=[account]), storage, tmp_path
+
+
+def _with_proof(usage):
+    observed = usage.captured_at
+    return replace(
+        usage,
+        model_capability_observations=(
+            {
+                "account_id": "GPT1",
+                "model_id": "gpt-6-sol",
+                "runner_id": "codex_cli",
+                "catalog_observed_at": observed.isoformat(),
+                "catalog_fresh_until": (observed + timedelta(hours=1)).isoformat(),
+                "catalog_visible": True,
+                "meter_visible": True,
+                "runner_invocable": True,
+                "supported_in_api": True,
+            },
+        ),
+    )
+
+
+def test_start_probe_is_bound_to_one_request_even_after_a_failed_probe(ready_quota, monkeypatch):
+    config, state, root = ready_quota
+    calls = []
+
+    def fetch(plan, accounts, **options):
+        assert plan is config
+        assert [account.id for account in accounts] == ["GPT1"]
+        assert options == {"hive_model_probe": "gpt-6-sol", "save_snapshots": True}
+        assert (root / "hive-start-evidence" / REQUEST).is_file()
+        calls.append(True)
+        if len(calls) == 1:
+            raise RuntimeError("synthetic transport failure")
+        state["current"] = _with_proof(state["current"])
+
+    monkeypatch.setattr(evidence, "fetch_all", fetch)
+    with pytest.raises(RuntimeError, match="synthetic transport failure"):
+        evidence.prepare_hive_start_evidence(config, REQUEST)
+    assert evidence.prepare_hive_start_evidence(config, REQUEST) == "already_attempted"
+    assert len(calls) == 1
+    assert evidence.prepare_hive_start_evidence(config, "b" * 32) == "observed"
+    assert len(calls) == 2
+
+
+def test_reused_observation_never_turns_into_a_retry_charge(ready_quota, monkeypatch):
+    config, state, _ = ready_quota
+    original = state["current"]
+    state["current"] = _with_proof(original)
+    monkeypatch.setattr(evidence, "fetch_all", lambda *args, **kwargs: pytest.fail("paid probe"))
+    assert evidence.prepare_hive_start_evidence(config, REQUEST) == "reused"
+    state["current"] = original
+    assert evidence.prepare_hive_start_evidence(config, REQUEST) == "already_attempted"
+
+
+def test_concurrent_retries_share_the_one_durable_attempt(ready_quota, monkeypatch):
+    config, _, _ = ready_quota
+    ready = Barrier(2)
+    calls = []
+    monkeypatch.setattr(evidence, "fetch_all", lambda *args, **kwargs: calls.append(True))
+
+    def prepare():
+        ready.wait(timeout=5)
+        return evidence.prepare_hive_start_evidence(config, REQUEST)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = [pool.submit(prepare) for _ in range(2)]
+        assert sorted(result.result(timeout=10) for result in results) == [
+            "already_attempted", "unattested"
+        ]
+    assert calls == [True]
+
+
+def test_invalid_request_and_wrong_account_do_not_claim_an_attempt(ready_quota, monkeypatch):
+    config, state, root = ready_quota
+    monkeypatch.setattr(evidence, "fetch_all", lambda *args, **kwargs: pytest.fail("paid probe"))
+    with pytest.raises(ValueError, match="Ungültige"):
+        evidence.prepare_hive_start_evidence(config, "../outside")
+    state["current"] = replace(state["current"], backend_account_id="another-account")
+    assert evidence.prepare_hive_start_evidence(config, REQUEST) == "quota_unavailable"
+    assert not (root / "hive-start-evidence").exists()
+
+
+def test_cli_exposes_the_explicit_start_request(tmp_path, monkeypatch, capsys):
+    from codex_usage import cli
+
+    config = AppConfig(accounts=[])
+    monkeypatch.setattr(cli, "load_config", lambda _: config)
+    monkeypatch.setattr(
+        evidence, "prepare_hive_start_evidence",
+        lambda candidate, request: "reused" if (candidate is config and request == REQUEST) else "",
+    )
+    assert main(["prepare-hive-start-evidence", "--request-id", REQUEST]) == 0
+    assert capsys.readouterr().out == '{"status": "reused"}\n'
