@@ -17,6 +17,16 @@ RELEASE = "b" * 64
 ACCOUNT = "fixture-backend-account"
 
 
+def test_journal_uses_systemd_boot_descriptor(monkeypatch):
+    def run(command, **kwargs):
+        assert "--boot=0123456789abcdef0123456789abcdef" in command
+        assert kwargs["check"] is True
+        return SimpleNamespace(stdout=b"entry")
+
+    monkeypatch.setattr(hive.subprocess, "run", run)
+    assert hive._journal("01234567-89ab-cdef-0123-456789abcdef") == b"entry"
+
+
 def _event(boot, observed):
     record = {
         "schema_version": 1,
