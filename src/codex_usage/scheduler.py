@@ -131,6 +131,7 @@ def fetch_all(
     auth_json_path: Path | None = None,
     save_snapshots: bool = False,
     hive_model_probe: str | None = None,
+    hive_probe_account_sha256: str | None = None,
 ) -> list[AccountUsage]:
     if not isinstance(config, AppConfig):
         raise ValueError("config is invalid")
@@ -208,6 +209,10 @@ def fetch_all(
             global_lock_held=serial_fetch_required,
             reject_ambiguous_backend_identity=account.id in ambiguous_direct_accounts,
             **({"hive_model_probe": hive_model_probe} if hive_model_probe else {}),
+            **(
+                {"hive_probe_account_sha256": hive_probe_account_sha256}
+                if hive_probe_account_sha256 is not None else {}
+            ),
         )
         try:
             current_state_generation = load_state_generation(account.id)
@@ -507,6 +512,7 @@ def _fetch_one(
     global_lock_held: bool = False,
     reject_ambiguous_backend_identity: bool = False,
     hive_model_probe: str | None = None,
+    hive_probe_account_sha256: str | None = None,
 ) -> AccountUsage:
     backend: object = None
     backend_used: object = None
@@ -538,6 +544,10 @@ def _fetch_one(
                         usage = fetch_account_usage_app_server(
                             account,
                             **({"hive_model_probe": hive_model_probe} if hive_model_probe else {}),
+                            **(
+                                {"hive_probe_account_sha256": hive_probe_account_sha256}
+                                if hive_probe_account_sha256 is not None else {}
+                            ),
                         )
                         return replace(
                             usage,

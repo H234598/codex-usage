@@ -707,6 +707,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     hive_prepare.add_argument("--request-id", required=True)
     hive_prepare.add_argument("--model", choices=HIVE_SOL_PROBE_MODELS)
+    hive_prepare.add_argument("--backend-account-sha256")
     hive_prepare.set_defaults(func=_cmd_prepare_hive_start_evidence)
 
     hive_import = sub.add_parser(
@@ -2557,7 +2558,10 @@ def _cmd_prepare_hive_start_evidence(args: argparse.Namespace) -> int:
     from .hive_start_evidence import prepare_hive_start_evidence
 
     status = prepare_hive_start_evidence(
-        load_config(args.config), args.request_id, model_id=args.model
+        load_config(args.config),
+        args.request_id,
+        model_id=args.model,
+        backend_account_sha256=args.backend_account_sha256,
     )
     print(json.dumps({"status": status}))
     return 0 if status in {"observed", "reused"} else 2

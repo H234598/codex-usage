@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 
 from .account_lock import account_lock
 from .app_server import HIVE_SOL_PROBE_MODELS
@@ -91,7 +92,11 @@ def _has_live_proof(usage: AccountUsage | None, now: datetime, model_id: str) ->
 
 
 def prepare_hive_start_evidence(
-    config: AppConfig, request_id: str, *, model_id: str | None = None
+    config: AppConfig,
+    request_id: str,
+    *,
+    model_id: str | None = None,
+    backend_account_sha256: str | None = None,
 ) -> str:
     """Run at most one probe for the start owner's durable request identifier."""
     if type(request_id) is not str or not _REQUEST_ID.fullmatch(request_id):
@@ -100,6 +105,11 @@ def prepare_hive_start_evidence(
         model_id = _LEGACY_MODEL
     if type(model_id) is not str or model_id not in HIVE_SOL_PROBE_MODELS:
         raise ValueError("Ungültiges Sol-Modell für den Hive-Start.")
+    if backend_account_sha256 is not None and (
+        type(backend_account_sha256) is not str
+        or re.fullmatch(r"[a-f0-9]{64}", backend_account_sha256) is None
+    ):
+        raise ValueError("Ungültige Kontobindung für den Hive-Start.")
     account = resolve_account(config, _ACCOUNT)
     directory = default_state_dir() / "hive-start-evidence"
     marker = directory / request_id
@@ -108,6 +118,10 @@ def prepare_hive_start_evidence(
         usage = _eligible_usage(account, now)
         if usage is None:
             return "quota_unavailable"
+        if backend_account_sha256 is not None and (
+            sha256(usage.backend_account_id.encode()).hexdigest() != backend_account_sha256
+        ):
+            return "account_mismatch"
         reusable = _has_live_proof(usage, now, model_id)
         ensure_private_directory(directory, label="Hive start evidence directory")
         try:
@@ -120,7 +134,16 @@ def prepare_hive_start_evidence(
             return "reused" if reusable else "already_attempted"
         if reusable:
             return "reused"
-        fetch_all(config, (account,), hive_model_probe=model_id, save_snapshots=True)
+        fetch_all(
+            config,
+            (account,),
+            hive_model_probe=model_id,
+            save_snapshots=True,
+            **(
+                {"hive_probe_account_sha256": backend_account_sha256}
+                if backend_account_sha256 is not None else {}
+            ),
+        )
         refreshed_at = datetime.now(UTC)
         refreshed = _eligible_usage(account, refreshed_at)
         return "observed" if _has_live_proof(refreshed, refreshed_at, model_id) else "unattested"

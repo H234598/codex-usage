@@ -106,6 +106,16 @@ def test_selected_sol_needs_its_own_proof_and_cannot_recharge_the_request(
     assert calls == [True]
 
 
+def test_root_account_mismatch_does_not_claim_or_probe(ready_quota, monkeypatch):
+    config, state, root = ready_quota
+    state["current"] = _with_proof(state["current"])
+    monkeypatch.setattr(evidence, "fetch_all", lambda *args, **kwargs: pytest.fail("paid probe"))
+    assert evidence.prepare_hive_start_evidence(
+        config, REQUEST, backend_account_sha256="b" * 64
+    ) == "account_mismatch"
+    assert not (root / "hive-start-evidence").exists()
+
+
 def test_reused_observation_never_turns_into_a_retry_charge(ready_quota, monkeypatch):
     config, state, _ = ready_quota
     original = state["current"]
@@ -151,13 +161,21 @@ def test_cli_exposes_the_explicit_start_request(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(cli, "load_config", lambda _: config)
     monkeypatch.setattr(
         evidence, "prepare_hive_start_evidence",
-        lambda candidate, request, *, model_id: (
+        lambda candidate, request, *, model_id, backend_account_sha256: (
             "reused"
-            if (candidate is config and request == REQUEST and model_id == "gpt-6.2-sol")
+            if (
+                candidate is config
+                and request == REQUEST
+                and model_id == "gpt-6.2-sol"
+                and backend_account_sha256 == "c" * 64
+            )
             else ""
         ),
     )
     assert main(
-        ["prepare-hive-start-evidence", "--request-id", REQUEST, "--model", "gpt-6.2-sol"]
+        [
+            "prepare-hive-start-evidence", "--request-id", REQUEST,
+            "--model", "gpt-6.2-sol", "--backend-account-sha256", "c" * 64,
+        ]
     ) == 0
     assert capsys.readouterr().out == '{"status": "reused"}\n'

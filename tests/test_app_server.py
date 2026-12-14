@@ -908,6 +908,39 @@ def test_app_server_does_not_retry_refresh_auth_error(tmp_path):
     assert usage.error == "unauthorized"
 
 
+def test_app_server_guards_approved_hive_account_before_the_model_turn(
+    tmp_path, monkeypatch
+):
+    from hashlib import sha256
+
+    auth_home = tmp_path / "codex-home"
+    auth_home.mkdir()
+    auth_path = auth_home / "auth.json"
+    expiry = datetime.now(UTC) + timedelta(hours=1)
+    _auth(auth_path, expiry, account_id="old-account")
+    account = Account(
+        id="GPT1", label="GPT1", profile_dir=str(tmp_path / "profile"),
+        auth_json_path=str(auth_path), backend="app-server",
+    )
+    guard_reached = []
+
+    def mutate_auth(*_args, before_probe, **_kwargs):
+        _auth(auth_path, expiry, account_id="new-account")
+        guard_reached.append(True)
+        before_probe()
+        pytest.fail("the model turn accepted a different backend account")
+
+    monkeypatch.setattr("codex_usage.app_server._read_rate_limits", mutate_auth)
+    usage = fetch_account_usage_app_server(
+        account,
+        hive_model_probe="gpt-6.2-sol",
+        hive_probe_account_sha256=sha256(b"old-account").hexdigest(),
+    )
+
+    assert guard_reached == [True]
+    assert usage.status == AccountStatus.LOGIN_REQUIRED
+
+
 def test_app_server_rejects_auth_identity_changed_during_rate_limit_read(
     tmp_path, monkeypatch
 ):

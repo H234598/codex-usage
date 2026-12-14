@@ -10,8 +10,10 @@ import signal
 import subprocess
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
@@ -85,6 +87,7 @@ def fetch_account_usage_app_server(
     timeout_seconds: int | float = APP_SERVER_TIMEOUT_SECONDS,
     codex_command: str | None = None,
     hive_model_probe: str | None = None,
+    hive_probe_account_sha256: str | None = None,
 ) -> AccountUsage:
     if not isinstance(account, Account):
         raise ValueError("account is invalid")
@@ -102,6 +105,12 @@ def fetch_account_usage_app_server(
         ) = _auth_context(account)
         if not (auth_user_id_before or auth_account_id_before):
             raise DirectAuthError("auth.json has no account identity")
+        def verify_probe_account() -> None:
+            if hive_probe_account_sha256 is not None:
+                _require_probe_account(_auth_context(account)[3], hive_probe_account_sha256)
+
+        if hive_probe_account_sha256 is not None:
+            _require_probe_account(auth_account_id_before, hive_probe_account_sha256)
         refresh = _should_refresh(auth_metadata.get("auth_access_expires_at"), now=captured_at)
         payload = _read_rate_limits(
             auth_path.parent,
@@ -112,6 +121,7 @@ def fetch_account_usage_app_server(
             expected_email=auth_email_before,
             expected_account_id=auth_account_id_before,
             hive_model_probe=hive_model_probe,
+            **({"before_probe": verify_probe_account} if hive_probe_account_sha256 else {}),
         )
         (
             _,
@@ -253,6 +263,11 @@ def _auth_context(
     )
 
 
+def _require_probe_account(account_id: str | None, approved_sha256: str) -> None:
+    if not account_id or sha256(account_id.encode()).hexdigest() != approved_sha256:
+        raise AppServerAuthError("Codex auth differs from the approved Hive probe account")
+
+
 def _read_rate_limits(
     codex_home: Path,
     *,
@@ -263,6 +278,7 @@ def _read_rate_limits(
     expected_email: str | None,
     expected_account_id: str | None = None,
     hive_model_probe: str | None = None,
+    before_probe: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     _validate_codex_home(codex_home)
     command = _resolve_codex(codex_command)
@@ -387,6 +403,8 @@ def _read_rate_limits(
             hive_model_probe is not None
             and hive_model_probe in result["_visible_model_ids"]
         ):
+            if before_probe is not None:
+                before_probe()
             observation, meter_limit_reached = _probe_hive_model(
                 process,
                 reader,
