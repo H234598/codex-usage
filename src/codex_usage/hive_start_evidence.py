@@ -6,6 +6,7 @@ import re
 from datetime import UTC, datetime, timedelta
 
 from .account_lock import account_lock
+from .app_server import HIVE_SOL_PROBE_MODELS
 from .config import AppConfig, default_state_dir, resolve_account
 from .direct import DirectAuthError, auth_identity_for_account
 from .integration_snapshot import _main_pool_denied
@@ -21,7 +22,7 @@ from .state import (
 
 _REQUEST_ID = re.compile(r"(?:[a-f0-9]{32}|[a-f0-9]{64})")
 _ACCOUNT = "GPT1"
-_MODEL = "gpt-6-sol"
+_LEGACY_MODEL = "gpt-6-sol"
 _RUNNER = "codex_cli"
 _QUOTA_AGE = timedelta(minutes=15)
 
@@ -61,13 +62,13 @@ def _eligible_usage(account: Account, now: datetime) -> AccountUsage | None:
     return usage
 
 
-def _has_live_proof(usage: AccountUsage | None, now: datetime) -> bool:
+def _has_live_proof(usage: AccountUsage | None, now: datetime, model_id: str) -> bool:
     if usage is None:
         return False
     for entry in usage.model_capability_observations:
         if (
             entry["account_id"] != _ACCOUNT
-            or entry["model_id"] != _MODEL
+            or entry["model_id"] != model_id
             or entry["runner_id"] != _RUNNER
             or not all(
                 entry[flag] is True
@@ -89,10 +90,16 @@ def _has_live_proof(usage: AccountUsage | None, now: datetime) -> bool:
     return False
 
 
-def prepare_hive_start_evidence(config: AppConfig, request_id: str) -> str:
+def prepare_hive_start_evidence(
+    config: AppConfig, request_id: str, *, model_id: str | None = None
+) -> str:
     """Run at most one probe for the start owner's durable request identifier."""
     if type(request_id) is not str or not _REQUEST_ID.fullmatch(request_id):
         raise ValueError("Ungültige Hive-Startanforderung.")
+    if model_id is None:
+        model_id = _LEGACY_MODEL
+    if type(model_id) is not str or model_id not in HIVE_SOL_PROBE_MODELS:
+        raise ValueError("Ungültiges Sol-Modell für den Hive-Start.")
     account = resolve_account(config, _ACCOUNT)
     directory = default_state_dir() / "hive-start-evidence"
     marker = directory / request_id
@@ -101,7 +108,7 @@ def prepare_hive_start_evidence(config: AppConfig, request_id: str) -> str:
         usage = _eligible_usage(account, now)
         if usage is None:
             return "quota_unavailable"
-        reusable = _has_live_proof(usage, now)
+        reusable = _has_live_proof(usage, now, model_id)
         ensure_private_directory(directory, label="Hive start evidence directory")
         try:
             marker.lstat()
@@ -113,7 +120,7 @@ def prepare_hive_start_evidence(config: AppConfig, request_id: str) -> str:
             return "reused" if reusable else "already_attempted"
         if reusable:
             return "reused"
-        fetch_all(config, (account,), hive_model_probe=_MODEL, save_snapshots=True)
+        fetch_all(config, (account,), hive_model_probe=model_id, save_snapshots=True)
         refreshed_at = datetime.now(UTC)
         refreshed = _eligible_usage(account, refreshed_at)
-        return "observed" if _has_live_proof(refreshed, refreshed_at) else "unattested"
+        return "observed" if _has_live_proof(refreshed, refreshed_at, model_id) else "unattested"

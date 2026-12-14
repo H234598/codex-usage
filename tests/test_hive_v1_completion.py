@@ -27,7 +27,7 @@ def test_journal_uses_systemd_boot_descriptor(monkeypatch):
     assert hive._journal("01234567-89ab-cdef-0123-456789abcdef") == b"entry"
 
 
-def _event(boot, observed):
+def _event(boot, observed, model_id="gpt-6-sol"):
     record = {
         "schema_version": 1,
         "activation_id": "1" * 32,
@@ -42,7 +42,7 @@ def _event(boot, observed):
         "catalog_observed_at": hive._utc_text(observed),
         "turn_invocation_id": "2" * 32,
         "resume_invocation_id": "3" * 32,
-        "model": "gpt-6-sol",
+        "model": model_id,
         "reasoning": "low",
     }
     return {
@@ -92,14 +92,25 @@ def test_native_completion_rejects_repeated_expired_and_different_approval():
         hive._completion_from_journal(valid, boot, APPROVED, RELEASE, now + timedelta(minutes=15))
 
 
-def test_import_updates_only_the_current_model_evidence_for_matching_account(monkeypatch, tmp_path):
+def test_native_completion_rejects_models_outside_the_bound_sol_route():
+    now = datetime.now(UTC)
+    boot = "01234567-89ab-cdef-0123-456789abcdef"
+    event = _event(boot, now - timedelta(seconds=2), "gpt-6-luna")
+    with pytest.raises(ValueError):
+        hive._completion_from_journal(_line(event), boot, APPROVED, RELEASE, now)
+
+
+@pytest.mark.parametrize("model_id", ("gpt-6-sol", "gpt-6.2-sol"))
+def test_import_updates_only_the_current_model_evidence_for_matching_account(
+    monkeypatch, tmp_path, model_id
+):
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
     monkeypatch.setattr(
         private_io, "pwd", SimpleNamespace(getpwuid=lambda _: SimpleNamespace(pw_dir=str(tmp_path)))
     )
     now = datetime.now(UTC)
     observed = now - timedelta(seconds=2)
-    monkeypatch.setattr(hive, "_journal", lambda boot: _line(_event(boot, observed)))
+    monkeypatch.setattr(hive, "_journal", lambda boot: _line(_event(boot, observed, model_id)))
     account = Account("GPT1", "GPT1", "/unused", backend="app-server")
     current = AccountUsage(
         account_id=account.id,
@@ -136,7 +147,7 @@ def test_import_updates_only_the_current_model_evidence_for_matching_account(mon
         "entries": [
             {
                 "account_id": "GPT1",
-                "model_id": "gpt-6-sol",
+                "model_id": model_id,
                 "runner_id": "codex_cli",
                 "catalog_observed_at": hive._utc_text(observed),
                 "catalog_fresh_until": hive._utc_text(observed + timedelta(hours=1)),

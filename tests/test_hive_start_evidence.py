@@ -38,14 +38,14 @@ def ready_quota(tmp_path, monkeypatch):
     return AppConfig(accounts=[account]), storage, tmp_path
 
 
-def _with_proof(usage):
+def _with_proof(usage, model_id="gpt-6-sol"):
     observed = usage.captured_at
     return replace(
         usage,
         model_capability_observations=(
             {
                 "account_id": "GPT1",
-                "model_id": "gpt-6-sol",
+                "model_id": model_id,
                 "runner_id": "codex_cli",
                 "catalog_observed_at": observed.isoformat(),
                 "catalog_fresh_until": (observed + timedelta(hours=1)).isoformat(),
@@ -79,6 +79,31 @@ def test_start_probe_is_bound_to_one_request_even_after_a_failed_probe(ready_quo
     assert len(calls) == 1
     assert evidence.prepare_hive_start_evidence(config, "b" * 32) == "observed"
     assert len(calls) == 2
+
+
+def test_selected_sol_needs_its_own_proof_and_cannot_recharge_the_request(
+    ready_quota, monkeypatch
+):
+    config, state, root = ready_quota
+    state["current"] = _with_proof(state["current"])
+    calls = []
+
+    def fetch(plan, accounts, **options):
+        assert plan is config
+        assert [account.id for account in accounts] == ["GPT1"]
+        assert options == {"hive_model_probe": "gpt-6.2-sol", "save_snapshots": True}
+        assert (root / "hive-start-evidence" / REQUEST).is_file()
+        calls.append(True)
+        state["current"] = _with_proof(state["current"], "gpt-6.2-sol")
+
+    monkeypatch.setattr(evidence, "fetch_all", fetch)
+    with pytest.raises(ValueError, match="Ungültiges Sol-Modell"):
+        evidence.prepare_hive_start_evidence(config, REQUEST, model_id="gpt-6-luna")
+    assert not (root / "hive-start-evidence").exists()
+    assert evidence.prepare_hive_start_evidence(config, REQUEST, model_id="gpt-6.2-sol") == "observed"
+    assert evidence.prepare_hive_start_evidence(config, REQUEST, model_id="gpt-6.2-sol") == "reused"
+    assert evidence.prepare_hive_start_evidence(config, REQUEST, model_id="gpt-6-sol") == "already_attempted"
+    assert calls == [True]
 
 
 def test_reused_observation_never_turns_into_a_retry_charge(ready_quota, monkeypatch):
@@ -126,7 +151,13 @@ def test_cli_exposes_the_explicit_start_request(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(cli, "load_config", lambda _: config)
     monkeypatch.setattr(
         evidence, "prepare_hive_start_evidence",
-        lambda candidate, request: "reused" if (candidate is config and request == REQUEST) else "",
+        lambda candidate, request, *, model_id: (
+            "reused"
+            if (candidate is config and request == REQUEST and model_id == "gpt-6.2-sol")
+            else ""
+        ),
     )
-    assert main(["prepare-hive-start-evidence", "--request-id", REQUEST]) == 0
+    assert main(
+        ["prepare-hive-start-evidence", "--request-id", REQUEST, "--model", "gpt-6.2-sol"]
+    ) == 0
     assert capsys.readouterr().out == '{"status": "reused"}\n'

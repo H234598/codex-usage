@@ -46,6 +46,7 @@ APP_SERVER_STDERR_BYTES = 4096
 APP_SERVER_READER_JOIN_TIMEOUT_SECONDS = 2
 TOKEN_REFRESH_WINDOW_SECONDS = 15 * 60
 HIVE_PROBE_MODELS = ("gpt-6-luna", "gpt-6-sol", "gpt-6.2-sol")
+HIVE_SOL_PROBE_MODELS = tuple(model for model in HIVE_PROBE_MODELS if model.endswith("-sol"))
 _HIVE_PROBE_REPLY = "OK"
 
 

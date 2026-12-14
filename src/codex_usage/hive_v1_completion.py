@@ -10,6 +10,7 @@ from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 
+from .app_server import HIVE_SOL_PROBE_MODELS
 from .direct import DirectAuthError, auth_identity_for_account
 from .integration_snapshot import _main_pool_denied
 from .json_utils import loads_strict
@@ -26,7 +27,6 @@ from .state import (
 _UNIT = "the-hive-home-broker.service"
 _PREFIX = "HIVE_V1_NATIVE_COMPLETION "
 _ACCOUNT = "GPT1"
-_MODEL = "gpt-6-sol"
 _RUNNER = "codex_cli"
 _TTL = timedelta(minutes=15)
 _DIGEST = re.compile(r"[0-9a-f]{64}")
@@ -63,6 +63,7 @@ class HiveV1CompletionError(ValueError):
 class _Completion:
     observed_at: datetime
     backend_account_sha256: str
+    model_id: str
 
 
 def _matches(pattern: re.Pattern[str], value: object) -> bool:
@@ -128,7 +129,7 @@ def _completion_from_journal(
             or record["release_manifest_sha256"] != release_sha256
             or record["consumed_journal_sha256"] == approved_sha256
             or record["account_id"] != _ACCOUNT
-            or record["model"] != _MODEL
+            or record["model"] not in HIVE_SOL_PROBE_MODELS
             or record["reasoning"] != "low"
             or not all(_matches(_DIGEST, record[key]) for key in _DIGEST_FIELDS)
             or not all(_matches(_INVOCATION, record[key]) for key in _INVOCATION_FIELDS)
@@ -150,7 +151,7 @@ def _completion_from_journal(
             or not now - _TTL < observed <= emitted <= now
         ):
             raise ValueError
-        candidates.append(_Completion(observed, record["backend_account_sha256"]))
+        candidates.append(_Completion(observed, record["backend_account_sha256"], record["model"]))
     if len(candidates) != 1:
         raise ValueError
     return candidates[0]
@@ -201,7 +202,7 @@ def import_hive_v1_completion(account: Account, approved_sha256: str, release_sh
                 "Der Abschluss passt zu keinem aktuellen GPT1-Kontostand."
             ) from exc
 
-        model_key = (_MODEL, _RUNNER)
+        model_key = (completion.model_id, _RUNNER)
         observations = {
             (entry["model_id"], entry["runner_id"]): entry
             for entry in current.model_capability_observations
@@ -219,7 +220,7 @@ def import_hive_v1_completion(account: Account, approved_sha256: str, release_sh
             )
         observations[model_key] = {
             "account_id": _ACCOUNT,
-            "model_id": _MODEL,
+            "model_id": completion.model_id,
             "runner_id": _RUNNER,
             "catalog_observed_at": _utc_text(completion.observed_at),
             "catalog_fresh_until": _utc_text(completion.observed_at + MODEL_CAPABILITY_TTL),
