@@ -1,0 +1,119 @@
+"""Prepare model evidence once for an explicitly requested GPT1/Sol start."""
+
+from __future__ import annotations
+
+import re
+from datetime import UTC, datetime, timedelta
+
+from .account_lock import account_lock
+from .config import AppConfig, default_state_dir, resolve_account
+from .direct import DirectAuthError, auth_identity_for_account
+from .integration_snapshot import _main_pool_denied
+from .models import MODEL_CAPABILITY_LIFETIMES, Account, AccountUsage
+from .private_io import ensure_private_directory, write_private_text
+from .scheduler import fetch_all
+from .state import (
+    _can_carry_model_observations,
+    _optional_datetime,
+    load_current_usage,
+    load_state_generation,
+)
+
+_REQUEST_ID = re.compile(r"(?:[a-f0-9]{32}|[a-f0-9]{64})")
+_ACCOUNT = "GPT1"
+_MODEL = "gpt-6-sol"
+_RUNNER = "codex_cli"
+_QUOTA_AGE = timedelta(minutes=15)
+
+
+def _eligible_usage(account: Account, now: datetime) -> AccountUsage | None:
+    usage = load_current_usage(account.id)
+    if (
+        account.id != _ACCOUNT
+        or account.backend != "app-server"
+        or usage is None
+        or not _can_carry_model_observations(usage)
+        or usage.state_generation != load_state_generation(account.id)
+        or not now - _QUOTA_AGE < usage.captured_at <= now
+        or _main_pool_denied(usage)
+        or usage.weekly is None
+    ):
+        return None
+    quota = usage.weekly
+    remaining = quota.remaining_percent
+    if (
+        remaining is None
+        or remaining <= 0
+        or quota.reset_at is None
+        or not now < quota.reset_at <= usage.captured_at + timedelta(days=7)
+    ):
+        return None
+    try:
+        user_id, account_id = auth_identity_for_account(account)
+    except DirectAuthError:
+        return None
+    if (
+        not account_id
+        or account_id != usage.backend_account_id
+        or (user_id and usage.backend_user_id and user_id != usage.backend_user_id)
+    ):
+        return None
+    return usage
+
+
+def _has_live_proof(usage: AccountUsage | None, now: datetime) -> bool:
+    if usage is None:
+        return False
+    for entry in usage.model_capability_observations:
+        if (
+            entry["account_id"] != _ACCOUNT
+            or entry["model_id"] != _MODEL
+            or entry["runner_id"] != _RUNNER
+            or not all(
+                entry[flag] is True
+                for flag in (
+                    "catalog_visible", "meter_visible", "runner_invocable", "supported_in_api"
+                )
+            )
+        ):
+            continue
+        observed = _optional_datetime(entry["catalog_observed_at"])
+        expires = _optional_datetime(entry["catalog_fresh_until"])
+        if (
+            observed is not None
+            and expires is not None
+            and observed <= now < expires
+            and expires - observed in MODEL_CAPABILITY_LIFETIMES
+        ):
+            return True
+    return False
+
+
+def prepare_hive_start_evidence(config: AppConfig, request_id: str) -> str:
+    """Run at most one probe for the start owner's durable request identifier."""
+    if type(request_id) is not str or not _REQUEST_ID.fullmatch(request_id):
+        raise ValueError("Ungültige Hive-Startanforderung.")
+    account = resolve_account(config, _ACCOUNT)
+    directory = default_state_dir() / "hive-start-evidence"
+    marker = directory / request_id
+    with account_lock("__hive_gpt1_sol_start_evidence__"):
+        now = datetime.now(UTC)
+        usage = _eligible_usage(account, now)
+        if usage is None:
+            return "quota_unavailable"
+        reusable = _has_live_proof(usage, now)
+        ensure_private_directory(directory, label="Hive start evidence directory")
+        try:
+            marker.lstat()
+        except FileNotFoundError:
+            write_private_text(
+                marker, "claimed\n", label="Hive start evidence request", replace_existing=False
+            )
+        else:
+            return "reused" if reusable else "already_attempted"
+        if reusable:
+            return "reused"
+        fetch_all(config, (account,), hive_model_probe=_MODEL, save_snapshots=True)
+        refreshed_at = datetime.now(UTC)
+        refreshed = _eligible_usage(account, refreshed_at)
+        return "observed" if _has_live_proof(refreshed, refreshed_at) else "unattested"
