@@ -20,6 +20,7 @@ from .consumption import (
 from .history import CREDIT_HISTORY_WINDOW_SECONDS, MAX_HISTORY_SAMPLES
 from .json_utils import loads_strict
 from .models import (
+    MODEL_CAPABILITY_LIFETIMES,
     AccountStatus,
     AccountUsage,
     LimitWindow,
@@ -155,9 +156,7 @@ class CurrentSourceSnapshot:
                 fresh = datetime.fromisoformat(
                     _canonical_timestamp(entry.get("catalog_fresh_until"))
                 )
-                if observed > issued or fresh - observed != timedelta(
-                    seconds=_FRESHNESS_SECONDS
-                ):
+                if observed > issued or fresh - observed not in MODEL_CAPABILITY_LIFETIMES:
                     raise IntegrationInvalidSource()
                 if issued < fresh:
                     entries.append(entry)

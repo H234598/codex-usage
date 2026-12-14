@@ -17,6 +17,7 @@ from .config import default_state_dir
 from .extractor import LOCAL_TZ
 from .json_utils import loads_strict
 from .models import (
+    MODEL_CAPABILITY_LIFETIMES,
     AccountStatus,
     AccountUsage,
     LimitWindow,
@@ -381,7 +382,7 @@ def _model_observations_for_current(
             observed is not None
             and fresh_until is not None
             and observed <= usage.captured_at < fresh_until
-            and fresh_until - observed == timedelta(minutes=15)
+            and fresh_until - observed in MODEL_CAPABILITY_LIFETIMES
         ):
             kept[(model, entry["runner_id"])] = entry
     for entry in incoming:

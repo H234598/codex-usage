@@ -11,7 +11,7 @@ import subprocess
 import threading
 import time
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -32,7 +32,7 @@ from .direct import (
 )
 from .extractor import LOCAL_TZ
 from .json_utils import loads_strict
-from .models import Account, AccountStatus, AccountUsage, LimitWindow
+from .models import MODEL_CAPABILITY_TTL, Account, AccountStatus, AccountUsage, LimitWindow
 from .usage_limits import parse_app_server_usage_pools
 from .usage_resets import parse_usage_resets
 
@@ -46,7 +46,7 @@ APP_SERVER_STDERR_BYTES = 4096
 APP_SERVER_READER_JOIN_TIMEOUT_SECONDS = 2
 TOKEN_REFRESH_WINDOW_SECONDS = 15 * 60
 HIVE_PROBE_MODELS = ("gpt-6-luna", "gpt-6-sol")
-_HIVE_PROBE_REPLY = "HIVE_MODEL_PROBE_OK"
+_HIVE_PROBE_REPLY = "OK"
 
 
 class AppServerError(Exception):
@@ -583,7 +583,7 @@ def _probe_hive_model(
                 "input": [
                     {
                         "type": "text",
-                        "text": f"Reply with exactly {_HIVE_PROBE_REPLY}. Do not use any tools.",
+                        "text": f"Reply exactly: {_HIVE_PROBE_REPLY}",
                         "text_elements": [],
                     }
                 ],
@@ -636,7 +636,7 @@ def _probe_hive_model(
             observed = datetime.now(UTC)
             return {
                 "catalog_observed_at": observed.isoformat().replace("+00:00", "Z"),
-                "catalog_fresh_until": (observed + timedelta(minutes=15))
+                "catalog_fresh_until": (observed + MODEL_CAPABILITY_TTL)
                 .isoformat()
                 .replace("+00:00", "Z"),
                 "catalog_visible": True,

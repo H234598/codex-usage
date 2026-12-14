@@ -13,7 +13,7 @@ from pathlib import Path
 from .direct import DirectAuthError, auth_identity_for_account
 from .integration_snapshot import _main_pool_denied
 from .json_utils import loads_strict
-from .models import Account
+from .models import MODEL_CAPABILITY_TTL, Account
 from .state import (
     _can_carry_model_observations,
     _optional_datetime,
@@ -222,7 +222,7 @@ def import_hive_v1_completion(account: Account, approved_sha256: str, release_sh
             "model_id": _MODEL,
             "runner_id": _RUNNER,
             "catalog_observed_at": _utc_text(completion.observed_at),
-            "catalog_fresh_until": _utc_text(completion.observed_at + _TTL),
+            "catalog_fresh_until": _utc_text(completion.observed_at + MODEL_CAPABILITY_TTL),
             "catalog_visible": True,
             "meter_visible": True,
             "runner_invocable": True,

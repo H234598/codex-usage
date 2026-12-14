@@ -2539,18 +2539,20 @@ def test_remove_account_state_deletes_current_snapshot_and_debug(tmp_path, monke
 
 
 @pytest.mark.parametrize(
-    ("changes", "retained"),
+    ("changes", "retained", "fresh_until"),
     (
-        ({}, True),
-        ({"model_capability_catalog": ()}, False),
-        ({"model_capability_probe": "gpt-6-luna"}, False),
-        ({"backend_account_id": "test-reactivated"}, False),
-        ({"stale": True}, False),
-        ({"captured_at": datetime(2026, 12, 3, 10, 15, tzinfo=UTC)}, False),
+        ({}, True, "2026-12-03T10:15:00Z"),
+        ({"model_capability_catalog": ()}, False, "2026-12-03T10:15:00Z"),
+        ({"model_capability_probe": "gpt-6-luna"}, False, "2026-12-03T10:15:00Z"),
+        ({"backend_account_id": "test-reactivated"}, False, "2026-12-03T10:15:00Z"),
+        ({"stale": True}, False, "2026-12-03T10:15:00Z"),
+        ({"captured_at": datetime(2026, 12, 3, 10, 15, tzinfo=UTC)}, False, "2026-12-03T10:15:00Z"),
+        ({"captured_at": datetime(2026, 12, 3, 10, 45, tzinfo=UTC)}, True, "2026-12-03T11:00:00Z"),
+        ({"captured_at": datetime(2026, 12, 3, 11, 0, tzinfo=UTC)}, False, "2026-12-03T11:00:00Z"),
     ),
 )
 def test_current_save_keeps_only_fresh_observations_for_the_same_visible_model(
-    tmp_path, changes, retained
+    tmp_path, changes, retained, fresh_until
 ):
     observed = datetime(2026, 12, 3, 10, 0, tzinfo=UTC)
     entry = {
@@ -2558,7 +2560,7 @@ def test_current_save_keeps_only_fresh_observations_for_the_same_visible_model(
         "model_id": "gpt-6-luna",
         "runner_id": "codex_cli",
         "catalog_observed_at": "2026-12-03T10:00:00Z",
-        "catalog_fresh_until": "2026-12-03T10:15:00Z",
+        "catalog_fresh_until": fresh_until,
         "catalog_visible": True,
         "meter_visible": True,
         "runner_invocable": True,

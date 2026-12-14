@@ -13,6 +13,7 @@ from .integration_snapshot import (
     _scan_secrets,
 )
 from .json_utils import loads_strict
+from .models import MODEL_CAPABILITY_LIFETIMES
 from .private_io import IntegrationEvidenceInvalid
 
 POOL_AUTHORITY_SOURCE_FILENAME = "pool-authority-source-v2.json"
@@ -310,7 +311,7 @@ def _canonical_model_capabilities(
             or len(model_id) > 128
             or len(runner_id) > 64
             or not observed <= issued < fresh
-            or fresh - observed != POOL_AUTHORITY_TTL
+            or fresh - observed not in MODEL_CAPABILITY_LIFETIMES
             or any(type(entry[flag]) is not bool for flag in _CAPABILITY_FLAGS)
             or (
                 not entry["catalog_visible"]
