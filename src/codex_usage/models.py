@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field, replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from enum import StrEnum
 from typing import Any, cast
 
 from .usage_resets import UsageResetState
+
+MODEL_CAPABILITY_TTL = timedelta(hours=1)
+MODEL_CAPABILITY_LIFETIMES = (timedelta(minutes=15), MODEL_CAPABILITY_TTL)
 
 _KNOWN_WINDOW_NAMES = frozenset(
     {

@@ -139,7 +139,7 @@ def test_import_updates_only_the_current_model_evidence_for_matching_account(mon
                 "model_id": "gpt-6-sol",
                 "runner_id": "codex_cli",
                 "catalog_observed_at": hive._utc_text(observed),
-                "catalog_fresh_until": hive._utc_text(observed + timedelta(minutes=15)),
+                "catalog_fresh_until": hive._utc_text(observed + timedelta(hours=1)),
                 "catalog_visible": True,
                 "meter_visible": True,
                 "runner_invocable": True,
@@ -148,7 +148,8 @@ def test_import_updates_only_the_current_model_evidence_for_matching_account(mon
         ],
     }
     assert not hive.import_hive_v1_completion(account, APPROVED, RELEASE)
-    assert snapshot.model_capabilities_at(now + timedelta(minutes=15)) is None
+    assert snapshot.model_capabilities_at(now + timedelta(minutes=15)) == capabilities
+    assert snapshot.model_capabilities_at(observed + timedelta(hours=1)) is None
 
     refreshed = replace(current, captured_at=now, model_capability_catalog=())
     save_current_usage(refreshed)

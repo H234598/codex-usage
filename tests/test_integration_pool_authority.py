@@ -89,6 +89,13 @@ def test_v3_projection_binds_fresh_model_observations_to_usage_generation():
     assert parse_pool_authority_projection(
         serialize_pool_authority_projection(projection)
     ) == projection
+    hour_entry = {**entry, "catalog_fresh_until": "2026-08-31T12:55:00Z"}
+    hour_projection = build([hour_entry])
+    assert hour_projection["model_capabilities"]["entries"] == [hour_entry]
+    assert hour_projection["expires_at"] == "2026-08-31T12:15:00Z"
+    assert parse_pool_authority_projection(
+        serialize_pool_authority_projection(hour_projection)
+    ) == hour_projection
     for entries in (
         [{**entry, "account_id": "foreign-account"}],
         [{**entry, "catalog_visible": False}],

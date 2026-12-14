@@ -254,7 +254,7 @@ for line in sys.stdin:
                 "quota read before terminal event"
             )
         emit("item/completed", threadId="test-thread", turnId="test-turn",
-             item={{"type": "agentMessage", "text": "HIVE_MODEL_PROBE_OK"}})
+             item={{"type": "agentMessage", "text": "OK"}})
         emit("turn/completed", threadId="test-thread",
              turn={{"id": "test-turn", "status": "completed"}})
 """
@@ -585,12 +585,16 @@ def test_hive_model_evidence_requires_a_metered_turn_without_rerouting(tmp_path,
     assert thread["params"]["ephemeral"] is True
     assert thread["params"]["allowProviderModelFallback"] is False
     assert turn["params"]["effort"] == "low"
+    assert turn["params"]["input"][0]["text"] == "Reply exactly: OK"
     if outcome == "success":
         (observation,) = usage.model_capability_observations
         assert observation["account_id"] == "alpha"
         assert observation["model_id"] == "gpt-6-luna"
         assert observation["meter_visible"] is True
         assert observation["runner_invocable"] is True
+        fresh_until = datetime.fromisoformat(observation["catalog_fresh_until"])
+        observed_at = datetime.fromisoformat(observation["catalog_observed_at"])
+        assert fresh_until - observed_at == timedelta(hours=1)
     else:
         assert usage.model_capability_observations == ()
     if outcome == "meter-limit-confirmed":
