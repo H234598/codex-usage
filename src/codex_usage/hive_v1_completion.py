@@ -78,7 +78,7 @@ def _journal(boot_id: str) -> bytes:
         [
             "/usr/bin/journalctl",
             "--system",
-            f"--boot={boot_id}",
+            f"--boot={boot_id.replace('-', '')}",
             "--no-pager",
             "--output=json",
             "--output-fields=MESSAGE,_UID,_SYSTEMD_UNIT,_SYSTEMD_INVOCATION_ID,_BOOT_ID",
