@@ -491,6 +491,7 @@ def test_app_server_fetch_uses_only_account_methods(tmp_path):
     assert not any(method.startswith(("thread/", "turn/")) for method in methods)
 
 
+@pytest.mark.parametrize("model", ("gpt-6-luna", "gpt-6.2-sol"))
 @pytest.mark.parametrize(
     "outcome",
     (
@@ -500,7 +501,7 @@ def test_app_server_fetch_uses_only_account_methods(tmp_path):
         "post-account-mismatch",
     ),
 )
-def test_hive_model_evidence_requires_a_metered_turn_without_rerouting(tmp_path, outcome):
+def test_hive_model_evidence_requires_a_metered_turn_without_rerouting(tmp_path, outcome, model):
     now = datetime.now(UTC)
     auth_file = tmp_path / "auth.json"
     _auth(auth_file, now + timedelta(hours=1))
@@ -541,7 +542,7 @@ def test_hive_model_evidence_requires_a_metered_turn_without_rerouting(tmp_path,
         requests,
         rate_limits_extra_payload=rate_limits,
         post_turn_rate_limits_extra=post_turn_rate_limits,
-        model_id="gpt-6-luna",
+        model_id=model,
         hive_probe_result=outcome,
     )
     account = Account(
@@ -554,7 +555,7 @@ def test_hive_model_evidence_requires_a_metered_turn_without_rerouting(tmp_path,
     usage = fetch_account_usage_app_server(
         account,
         codex_command=command,
-        hive_model_probe="gpt-6-luna",
+        hive_model_probe=model,
     )
     sent = json.loads(requests.read_text())
     if outcome in {"pre-account-mismatch", "post-account-mismatch"}:
@@ -589,7 +590,7 @@ def test_hive_model_evidence_requires_a_metered_turn_without_rerouting(tmp_path,
     if outcome == "success":
         (observation,) = usage.model_capability_observations
         assert observation["account_id"] == "alpha"
-        assert observation["model_id"] == "gpt-6-luna"
+        assert observation["model_id"] == model
         assert observation["meter_visible"] is True
         assert observation["runner_invocable"] is True
         fresh_until = datetime.fromisoformat(observation["catalog_fresh_until"])
