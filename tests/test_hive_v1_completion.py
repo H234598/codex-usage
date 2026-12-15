@@ -165,6 +165,14 @@ def test_import_updates_only_the_current_model_evidence_for_matching_account(
     refreshed = replace(current, captured_at=now, model_capability_catalog=())
     save_current_usage(refreshed)
     assert not load_current_usage(account.id).model_capability_observations
-    with pytest.raises(hive.HiveV1CompletionError, match="neuerer GPT1-Kontostand"):
+    monkeypatch.setattr(hive, "fetch_account_usage_app_server", lambda *_, **__: refreshed)
+    with pytest.raises(hive.HiveV1CompletionError, match="neuere GPT1-Kontostand"):
         hive.import_hive_v1_completion(account, APPROVED, RELEASE)
     assert not load_current_usage(account.id).model_capability_observations
+
+    confirmed = replace(refreshed, model_capability_catalog=(model_id,))
+    monkeypatch.setattr(hive, "fetch_account_usage_app_server", lambda *_, **__: confirmed)
+    assert hive.import_hive_v1_completion(account, APPROVED, RELEASE)
+    restored = load_current_usage(account.id)
+    assert restored.captured_at == refreshed.captured_at
+    assert restored.model_capability_observations == tuple(capabilities["entries"])

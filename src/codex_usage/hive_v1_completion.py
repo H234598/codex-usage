@@ -10,7 +10,7 @@ from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 
-from .app_server import HIVE_SOL_PROBE_MODELS
+from .app_server import HIVE_SOL_PROBE_MODELS, AppServerError, fetch_account_usage_app_server
 from .direct import DirectAuthError, auth_identity_for_account
 from .integration_snapshot import _main_pool_denied
 from .json_utils import loads_strict
@@ -20,6 +20,7 @@ from .state import (
     _optional_datetime,
     _save_usage,
     account_state_lock,
+    backend_identity_matches,
     default_current_dir,
     load_current_usage,
 )
@@ -212,12 +213,27 @@ def import_hive_v1_completion(account: Account, approved_sha256: str, release_sh
             observed = _optional_datetime(previous.get("catalog_observed_at"))
             if observed is not None and observed >= completion.observed_at:
                 return False
-        # A newer ordinary refresh could have removed a previously imported Sol
-        # observation after evidence of catalog drift or a failed model probe.
+        # A newer refresh can have seen catalog drift. Check the visible catalog
+        # on the same account before restoring the original execution evidence.
         if current.captured_at > completion.observed_at:
-            raise HiveV1CompletionError(
-                "Seit dem Hive-Abschluss liegt ein neuerer GPT1-Kontostand vor."
-            )
+            try:
+                catalog = fetch_account_usage_app_server(account, timeout_seconds=15)
+            except AppServerError as exc:
+                raise HiveV1CompletionError(
+                    "Der aktuelle GPT1-Modellkatalog ist nicht prüfbar."
+                ) from exc
+            if (
+                not _can_carry_model_observations(catalog)
+                or not backend_identity_matches(current, catalog)
+                or _main_pool_denied(catalog)
+                or catalog.captured_at < current.captured_at
+                or completion.model_id not in (catalog.model_capability_catalog or ())
+                or not datetime.now(UTC) - _TTL < current.captured_at
+                or not datetime.now(UTC) - _TTL < completion.observed_at
+            ):
+                raise HiveV1CompletionError(
+                    "Der neuere GPT1-Kontostand bestätigt das Modell aus dem Hive-Abschluss nicht."
+                )
         observations[model_key] = {
             "account_id": _ACCOUNT,
             "model_id": completion.model_id,
