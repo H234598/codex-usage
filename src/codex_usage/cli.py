@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 
 from . import __version__
 from .account_lock import account_lock
-from .app_server import HIVE_PROBE_MODELS, HIVE_SOL_PROBE_MODELS
+from .app_server import HIVE_PROBE_MODELS
 from .bridge import (
     MAX_INGEST_BYTES,
     ingest_and_save,
@@ -706,7 +706,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "prepare-hive-start-evidence", help="Modellnachweis für einen GPT1/Sol-Start sichern"
     )
     hive_prepare.add_argument("--request-id", required=True)
-    hive_prepare.add_argument("--model", choices=HIVE_SOL_PROBE_MODELS)
+    hive_prepare.add_argument("--model")
     hive_prepare.add_argument("--backend-account-sha256")
     hive_prepare.add_argument("--verify-only", action="store_true")
     hive_prepare.set_defaults(func=_cmd_prepare_hive_start_evidence)

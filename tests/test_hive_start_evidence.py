@@ -2,6 +2,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from threading import Barrier
+from types import SimpleNamespace
 
 import pytest
 
@@ -15,6 +16,14 @@ REQUEST = "a" * 32
 
 @pytest.fixture
 def ready_quota(tmp_path, monkeypatch):
+    data = tmp_path / "data"
+    data.mkdir(mode=0o700)
+    (data / "codex-usage").mkdir(mode=0o700)
+    monkeypatch.setenv("XDG_DATA_HOME", str(data))
+    monkeypatch.setattr(
+        "codex_usage.private_io.pwd.getpwuid",
+        lambda _: SimpleNamespace(pw_dir=str(tmp_path)),
+    )
     now = datetime.now(UTC)
     account = Account("GPT1", "GPT1", "/unused", backend="app-server")
     quota = AccountUsage(
@@ -100,9 +109,13 @@ def test_selected_sol_needs_its_own_proof_and_cannot_recharge_the_request(
     with pytest.raises(ValueError, match="Ungültiges Sol-Modell"):
         evidence.prepare_hive_start_evidence(config, REQUEST, model_id="gpt-6-luna")
     assert not (root / "hive-start-evidence").exists()
-    assert evidence.prepare_hive_start_evidence(config, REQUEST, model_id="gpt-6.2-sol") == "observed"
+    assert evidence.prepare_hive_start_evidence(
+        config, REQUEST, model_id="gpt-6.2-sol",
+    ) == "observed"
     assert evidence.prepare_hive_start_evidence(config, REQUEST, model_id="gpt-6.2-sol") == "reused"
-    assert evidence.prepare_hive_start_evidence(config, REQUEST, model_id="gpt-6-sol") == "already_attempted"
+    assert evidence.prepare_hive_start_evidence(
+        config, REQUEST, model_id="gpt-6-sol",
+    ) == "already_attempted"
     assert calls == [True]
 
 
@@ -114,6 +127,31 @@ def test_root_account_mismatch_does_not_claim_or_probe(ready_quota, monkeypatch)
         config, REQUEST, backend_account_sha256="b" * 64
     ) == "account_mismatch"
     assert not (root / "hive-start-evidence").exists()
+
+
+def test_new_sol_revision_requires_a_bound_request(ready_quota, monkeypatch):
+    config, state, root = ready_quota
+    revision = "gpt-6.12-sol"
+    expected_account = evidence.sha256(b"synthetic-account").hexdigest()
+
+    def fetch(plan, accounts, **options):
+        assert plan is config
+        assert [account.id for account in accounts] == ["GPT1"]
+        assert options == {
+            "hive_model_probe": revision,
+            "hive_probe_account_sha256": expected_account,
+            "save_snapshots": True,
+        }
+        assert (root / "hive-start-evidence" / REQUEST).is_file()
+        state["current"] = _with_proof(state["current"], revision)
+
+    monkeypatch.setattr(evidence, "fetch_all", fetch)
+    with pytest.raises(ValueError, match="Ungültiges Sol-Modell"):
+        evidence.prepare_hive_start_evidence(config, REQUEST, model_id=revision)
+    assert not (root / "hive-start-evidence").exists()
+    options = {"model_id": revision, "backend_account_sha256": expected_account}
+    assert evidence.prepare_hive_start_evidence(config, REQUEST, **options) == "observed"
+    assert evidence.prepare_hive_start_evidence(config, REQUEST, **options) == "reused"
 
 
 def test_fresh_proof_for_a_changed_account_is_rejected(ready_quota, monkeypatch):

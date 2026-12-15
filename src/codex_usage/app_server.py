@@ -50,6 +50,19 @@ TOKEN_REFRESH_WINDOW_SECONDS = 15 * 60
 HIVE_PROBE_MODELS = ("gpt-6-luna", "gpt-6-sol", "gpt-6.2-sol")
 HIVE_SOL_PROBE_MODELS = tuple(model for model in HIVE_PROBE_MODELS if model.endswith("-sol"))
 _HIVE_PROBE_REPLY = "OK"
+_HIVE_SOL_REVISION = re.compile(r"gpt-[0-9]+(?:\.[0-9]+)*-sol")
+_HIVE_ACCOUNT_DIGEST = re.compile(r"[a-f0-9]{64}")
+
+
+def is_bound_hive_sol_probe(model: object, account_id: str, account_sha256: object) -> bool:
+    return (
+        account_id == "GPT1"
+        and type(account_sha256) is str
+        and _HIVE_ACCOUNT_DIGEST.fullmatch(account_sha256) is not None
+        and type(model) is str
+        and len(model) <= 128
+        and _HIVE_SOL_REVISION.fullmatch(model) is not None
+    )
 
 
 class AppServerError(Exception):
@@ -91,7 +104,11 @@ def fetch_account_usage_app_server(
 ) -> AccountUsage:
     if not isinstance(account, Account):
         raise ValueError("account is invalid")
-    if hive_model_probe is not None and hive_model_probe not in HIVE_PROBE_MODELS:
+    if (
+        hive_model_probe is not None
+        and hive_model_probe not in HIVE_PROBE_MODELS
+        and not is_bound_hive_sol_probe(hive_model_probe, account.id, hive_probe_account_sha256)
+    ):
         raise ValueError("unsupported Hive probe model")
     captured_at = datetime.now(tz=LOCAL_TZ)
     try:

@@ -491,17 +491,19 @@ def test_app_server_fetch_uses_only_account_methods(tmp_path):
     assert not any(method.startswith(("thread/", "turn/")) for method in methods)
 
 
-@pytest.mark.parametrize("model", ("gpt-6-luna", "gpt-6.2-sol"))
+@pytest.mark.parametrize("model", ("gpt-6-luna", "gpt-6.2-sol", "gpt-6.12-sol"))
 @pytest.mark.parametrize(
     "outcome",
     (
         "success", "no-meter", "rerouted", "exhausted", "top-blocked",
         "nested-blocked", "conflicting-blocked", "meter-limit", "post-limit",
         "meter-limit-unknown", "meter-limit-confirmed", "pre-account-mismatch",
-        "post-account-mismatch",
+        "post-account-mismatch", "not-visible",
     ),
 )
 def test_hive_model_evidence_requires_a_metered_turn_without_rerouting(tmp_path, outcome, model):
+    from hashlib import sha256
+
     now = datetime.now(UTC)
     auth_file = tmp_path / "auth.json"
     _auth(auth_file, now + timedelta(hours=1))
@@ -542,11 +544,11 @@ def test_hive_model_evidence_requires_a_metered_turn_without_rerouting(tmp_path,
         requests,
         rate_limits_extra_payload=rate_limits,
         post_turn_rate_limits_extra=post_turn_rate_limits,
-        model_id=model,
+        model_id="gpt-6-sol" if outcome == "not-visible" else model,
         hive_probe_result=outcome,
     )
     account = Account(
-        id="alpha",
+        id="GPT1" if model == "gpt-6.12-sol" else "alpha",
         label="Alpha",
         profile_dir=str(tmp_path / "profile"),
         auth_json_path=str(auth_file),
@@ -556,6 +558,9 @@ def test_hive_model_evidence_requires_a_metered_turn_without_rerouting(tmp_path,
         account,
         codex_command=command,
         hive_model_probe=model,
+        hive_probe_account_sha256=(
+            sha256(b"account-test").hexdigest() if account.id == "GPT1" else None
+        ),
     )
     sent = json.loads(requests.read_text())
     if outcome in {"pre-account-mismatch", "post-account-mismatch"}:
@@ -575,6 +580,10 @@ def test_hive_model_evidence_requires_a_metered_turn_without_rerouting(tmp_path,
         assert sent[-1]["method"] == "account/rateLimits/read"
         return
     assert usage.status is AccountStatus.OK
+    if outcome == "not-visible":
+        assert sent[-1]["method"] == "model/list"
+        assert not usage.model_capability_observations
+        return
     if outcome in {"exhausted", "top-blocked", "nested-blocked", "conflicting-blocked"}:
         assert sent[-1]["method"] == "model/list"
         assert not usage.model_capability_observations
@@ -589,7 +598,7 @@ def test_hive_model_evidence_requires_a_metered_turn_without_rerouting(tmp_path,
     assert turn["params"]["input"][0]["text"] == "Reply exactly: OK"
     if outcome == "success":
         (observation,) = usage.model_capability_observations
-        assert observation["account_id"] == "alpha"
+        assert observation["account_id"] == account.id
         assert observation["model_id"] == model
         assert observation["meter_visible"] is True
         assert observation["runner_invocable"] is True

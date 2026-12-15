@@ -15,7 +15,12 @@ from threading import Event
 from typing import Any, cast
 
 from .account_lock import account_lock
-from .app_server import HIVE_PROBE_MODELS, AppServerUnavailableError, fetch_account_usage_app_server
+from .app_server import (
+    HIVE_PROBE_MODELS,
+    AppServerUnavailableError,
+    fetch_account_usage_app_server,
+    is_bound_hive_sol_probe,
+)
 from .config import MAX_CONFIG_ACCOUNTS, AppConfig
 from .direct import (
     DirectAuthError,
@@ -139,8 +144,13 @@ def fetch_all(
     auth_json_path = _validated_auth_json_path(auth_json_path)
     account_list = _bounded_account_list(accounts)
     if hive_model_probe is not None and (
-        hive_model_probe not in HIVE_PROBE_MODELS
-        or len(account_list) != 1
+        len(account_list) != 1
+        or (
+            hive_model_probe not in HIVE_PROBE_MODELS
+            and not is_bound_hive_sol_probe(
+                hive_model_probe, account_list[0].id, hive_probe_account_sha256,
+            )
+        )
         or headed
         or direct
         or backend_override is not None

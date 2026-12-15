@@ -7,7 +7,7 @@ from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 
 from .account_lock import account_lock
-from .app_server import HIVE_SOL_PROBE_MODELS
+from .app_server import HIVE_SOL_PROBE_MODELS, is_bound_hive_sol_probe
 from .config import AppConfig, default_state_dir, resolve_account
 from .direct import DirectAuthError, auth_identity_for_account
 from .integration_snapshot import _main_pool_denied
@@ -111,7 +111,9 @@ def prepare_hive_start_evidence(
         raise ValueError("Ungültige Hive-Startanforderung.")
     if model_id is None:
         model_id = _LEGACY_MODEL
-    if type(model_id) is not str or model_id not in HIVE_SOL_PROBE_MODELS:
+    if model_id not in HIVE_SOL_PROBE_MODELS and not is_bound_hive_sol_probe(
+        model_id, _ACCOUNT, backend_account_sha256,
+    ):
         raise ValueError("Ungültiges Sol-Modell für den Hive-Start.")
     if backend_account_sha256 is not None and (
         type(backend_account_sha256) is not str
@@ -154,6 +156,8 @@ def prepare_hive_start_evidence(
         )
         refreshed_at = datetime.now(UTC)
         refreshed = _eligible_usage(account, refreshed_at)
-        if refreshed is not None and not _matches_backend_account(refreshed, backend_account_sha256):
+        if refreshed is not None and not _matches_backend_account(
+            refreshed, backend_account_sha256,
+        ):
             return "account_mismatch"
         return "observed" if _has_live_proof(refreshed, refreshed_at, model_id) else "unattested"
