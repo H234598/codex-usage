@@ -2588,6 +2588,7 @@ def test_remove_account_state_deletes_current_snapshot_and_debug(tmp_path, monke
     assert not (debug_dir / "privat-last-ingest.json").exists()
 
 
+@pytest.mark.parametrize("lifetime_minutes", (15, 60))
 @pytest.mark.parametrize(
     ("changes", "retained"),
     (
@@ -2596,19 +2597,27 @@ def test_remove_account_state_deletes_current_snapshot_and_debug(tmp_path, monke
         ({"model_capability_probe": "gpt-6-luna"}, False),
         ({"backend_account_id": "test-reactivated"}, False),
         ({"stale": True}, False),
-        ({"captured_at": datetime(2026, 12, 3, 10, 15, tzinfo=UTC)}, False),
+        ({"captured_at": datetime(2026, 12, 3, 11, 0, tzinfo=UTC)}, False),
     ),
 )
 def test_current_save_keeps_only_fresh_observations_for_the_same_visible_model(
-    tmp_path, changes, retained
+    tmp_path, monkeypatch, changes, retained, lifetime_minutes
 ):
+    from types import SimpleNamespace
+
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    monkeypatch.setattr(
+        "codex_usage.private_io.pwd.getpwuid",
+        lambda _: SimpleNamespace(pw_dir=str(tmp_path)),
+    )
     observed = datetime(2026, 12, 3, 10, 0, tzinfo=UTC)
+    expires = observed + timedelta(minutes=lifetime_minutes)
     entry = {
         "account_id": "test-account",
         "model_id": "gpt-6-luna",
         "runner_id": "codex_cli",
         "catalog_observed_at": "2026-12-03T10:00:00Z",
-        "catalog_fresh_until": "2026-12-03T10:15:00Z",
+        "catalog_fresh_until": expires.isoformat().replace("+00:00", "Z"),
         "catalog_visible": True,
         "meter_visible": True,
         "runner_invocable": True,
@@ -2624,7 +2633,7 @@ def test_current_save_keeps_only_fresh_observations_for_the_same_visible_model(
         weekly=LimitWindow(name="weekly", percent=75, duration_seconds=604_800),
         model_capability_observations=(entry,),
     )
-    current = tmp_path / "current"
+    current = state_module.default_current_dir()
     path = state_module.save_current_usage(original, current)
     following = replace(
         original,
