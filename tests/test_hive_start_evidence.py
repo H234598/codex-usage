@@ -10,6 +10,7 @@ from codex_usage import hive_start_evidence as evidence
 from codex_usage.cli import main
 from codex_usage.config import AppConfig
 from codex_usage.models import Account, AccountUsage, LimitWindow
+from codex_usage.source_lock import _source_lock_is_held, source_lock
 
 REQUEST = "a" * 32
 
@@ -177,6 +178,18 @@ def test_verify_only_requires_a_matching_proof_without_probing(ready_quota, monk
     monkeypatch.setattr(evidence, "fetch_all", lambda *args, **kwargs: pytest.fail("paid probe"))
     monkeypatch.setattr(evidence, "account_lock", lambda *args: pytest.fail("probe lock"))
     options = {"backend_account_sha256": expected_account, "verify_only": True}
+    with pytest.raises(ValueError, match="source lock is unavailable"):
+        evidence.prepare_hive_start_evidence(config, REQUEST, **options)
+    with source_lock(root):
+        pass
+    before = set(root.iterdir())
+    eligible = evidence._eligible_usage
+
+    def checked_usage(account, now):
+        assert _source_lock_is_held(root)
+        return eligible(account, now)
+
+    monkeypatch.setattr(evidence, "_eligible_usage", checked_usage)
     assert evidence.prepare_hive_start_evidence(config, REQUEST, **options) == "proof_unavailable"
     assert not (root / "hive-start-evidence").exists()
     state["current"] = _with_proof(state["current"])
@@ -184,7 +197,7 @@ def test_verify_only_requires_a_matching_proof_without_probing(ready_quota, monk
     assert evidence.prepare_hive_start_evidence(
         config, REQUEST, backend_account_sha256="b" * 64, verify_only=True
     ) == "account_mismatch"
-    assert not (root / "hive-start-evidence").exists()
+    assert set(root.iterdir()) == before
 
 
 def test_reused_observation_never_turns_into_a_retry_charge(ready_quota, monkeypatch):

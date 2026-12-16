@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import re
-from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 
@@ -15,6 +14,7 @@ from .integration_snapshot import _main_pool_denied
 from .models import MODEL_CAPABILITY_LIFETIMES, Account, AccountUsage
 from .private_io import ensure_private_directory, write_private_text
 from .scheduler import fetch_all
+from .source_lock import source_lock
 from .state import (
     _can_carry_model_observations,
     _optional_datetime,
@@ -122,7 +122,12 @@ def prepare_hive_start_evidence(
     ):
         raise ValueError("Ungültige Kontobindung für den Hive-Start.")
     account = resolve_account(config, _ACCOUNT)
-    with nullcontext() if verify_only else account_lock("__hive_gpt1_sol_start_evidence__"):
+    access = (
+        source_lock(default_state_dir(), create_lock=False)
+        if verify_only
+        else account_lock("__hive_gpt1_sol_start_evidence__")
+    )
+    with access:
         now = datetime.now(UTC)
         usage = _eligible_usage(account, now)
         if usage is None:
