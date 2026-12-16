@@ -175,6 +175,7 @@ def test_verify_only_requires_a_matching_proof_without_probing(ready_quota, monk
     config, state, root = ready_quota
     expected_account = evidence.sha256(b"synthetic-account").hexdigest()
     monkeypatch.setattr(evidence, "fetch_all", lambda *args, **kwargs: pytest.fail("paid probe"))
+    monkeypatch.setattr(evidence, "account_lock", lambda *args: pytest.fail("probe lock"))
     options = {"backend_account_sha256": expected_account, "verify_only": True}
     assert evidence.prepare_hive_start_evidence(config, REQUEST, **options) == "proof_unavailable"
     assert not (root / "hive-start-evidence").exists()
@@ -183,6 +184,7 @@ def test_verify_only_requires_a_matching_proof_without_probing(ready_quota, monk
     assert evidence.prepare_hive_start_evidence(
         config, REQUEST, backend_account_sha256="b" * 64, verify_only=True
     ) == "account_mismatch"
+    assert not (root / "hive-start-evidence").exists()
 
 
 def test_reused_observation_never_turns_into_a_retry_charge(ready_quota, monkeypatch):

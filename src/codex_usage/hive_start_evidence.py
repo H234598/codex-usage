@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 
@@ -106,7 +107,7 @@ def prepare_hive_start_evidence(
     backend_account_sha256: str | None = None,
     verify_only: bool = False,
 ) -> str:
-    """Run at most one probe for the start owner's durable request identifier."""
+    """Verify a saved proof or claim at most one probe for a start request."""
     if type(request_id) is not str or not _REQUEST_ID.fullmatch(request_id):
         raise ValueError("Ungültige Hive-Startanforderung.")
     if model_id is None:
@@ -121,9 +122,7 @@ def prepare_hive_start_evidence(
     ):
         raise ValueError("Ungültige Kontobindung für den Hive-Start.")
     account = resolve_account(config, _ACCOUNT)
-    directory = default_state_dir() / "hive-start-evidence"
-    marker = directory / request_id
-    with account_lock("__hive_gpt1_sol_start_evidence__"):
+    with nullcontext() if verify_only else account_lock("__hive_gpt1_sol_start_evidence__"):
         now = datetime.now(UTC)
         usage = _eligible_usage(account, now)
         if usage is None:
@@ -131,8 +130,10 @@ def prepare_hive_start_evidence(
         if not _matches_backend_account(usage, backend_account_sha256):
             return "account_mismatch"
         reusable = _has_live_proof(usage, now, model_id)
-        if verify_only and not reusable:
-            return "proof_unavailable"
+        if verify_only:
+            return "reused" if reusable else "proof_unavailable"
+        directory = default_state_dir() / "hive-start-evidence"
+        marker = directory / request_id
         ensure_private_directory(directory, label="Hive start evidence directory")
         try:
             marker.lstat()
