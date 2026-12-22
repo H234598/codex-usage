@@ -217,9 +217,16 @@ def _state_directory(path: object | None, default: Path) -> Path:
 def load_state_generation(
     account_id: str,
     directory: Path | None = None,
+    *,
+    source_lock_held: bool = False,
 ) -> int:
     _validate_snapshot_account_id(account_id)
     directory = _state_directory(directory, default_snapshot_dir())
+    if source_lock_held:
+        # State writers hold this Source lock before taking the account lock.
+        if not _source_lock_is_held(source_root_for_state_directory(directory)):
+            raise ValueError("state generation read requires held source lock")
+        return _load_state_generation_unlocked(account_id, directory)
     with account_state_lock(account_id):
         return _load_state_generation_unlocked(account_id, directory)
 

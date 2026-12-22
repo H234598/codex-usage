@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from codex_usage import hive_start_evidence as evidence
+from codex_usage import state as usage_state
 from codex_usage.cli import main
 from codex_usage.config import AppConfig
 from codex_usage.models import Account, AccountUsage, LimitWindow
@@ -40,7 +41,7 @@ def ready_quota(tmp_path, monkeypatch):
     )
     storage = {"current": quota}
     monkeypatch.setattr(evidence, "default_state_dir", lambda: tmp_path)
-    monkeypatch.setattr(evidence, "load_state_generation", lambda _: 0)
+    monkeypatch.setattr(evidence, "load_state_generation", lambda *args, **kwargs: 0)
     monkeypatch.setattr(evidence, "load_current_usage", lambda _: storage["current"])
     monkeypatch.setattr(
         evidence, "auth_identity_for_account", lambda _: ("synthetic-user", "synthetic-account")
@@ -185,9 +186,10 @@ def test_verify_only_requires_a_matching_proof_without_probing(ready_quota, monk
     before = set(root.iterdir())
     eligible = evidence._eligible_usage
 
-    def checked_usage(account, now):
+    def checked_usage(account, now, *, source_lock_held):
         assert _source_lock_is_held(root)
-        return eligible(account, now)
+        assert source_lock_held
+        return eligible(account, now, source_lock_held=source_lock_held)
 
     monkeypatch.setattr(evidence, "_eligible_usage", checked_usage)
     assert evidence.prepare_hive_start_evidence(config, REQUEST, **options) == "proof_unavailable"
@@ -198,6 +200,35 @@ def test_verify_only_requires_a_matching_proof_without_probing(ready_quota, monk
         config, REQUEST, backend_account_sha256="b" * 64, verify_only=True
     ) == "account_mismatch"
     assert set(root.iterdir()) == before
+
+
+def test_verify_only_reads_the_actual_generation_without_account_state_lock(
+    ready_quota, monkeypatch
+):
+    config, state, root = ready_quota
+    generations = root / "generations"
+    generations.mkdir(mode=0o700)
+    generation = generations / "GPT1.json"
+    generation.touch(mode=0o600)
+    generation.write_text('{"account":"GPT1","generation":2}', encoding="utf-8")
+    state["current"] = replace(_with_proof(state["current"]), state_generation=2)
+    monkeypatch.setattr(usage_state, "default_state_dir", lambda: root)
+    monkeypatch.setattr(evidence, "load_state_generation", usage_state.load_state_generation)
+    monkeypatch.setattr(
+        usage_state, "account_state_lock", lambda *_: pytest.fail("writable account lock")
+    )
+    monkeypatch.setattr(evidence, "fetch_all", lambda *args, **kwargs: pytest.fail("paid probe"))
+    with source_lock(root):
+        pass
+
+    assert evidence.prepare_hive_start_evidence(config, REQUEST, verify_only=True) == "reused"
+    state["current"] = replace(state["current"], state_generation=1)
+    assert (
+        evidence.prepare_hive_start_evidence(config, REQUEST, verify_only=True)
+        == "quota_unavailable"
+    )
+    with pytest.raises(ValueError, match="requires held source lock"):
+        usage_state.load_state_generation("GPT1", source_lock_held=True)
 
 
 def test_reused_observation_never_turns_into_a_retry_charge(ready_quota, monkeypatch):

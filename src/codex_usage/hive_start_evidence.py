@@ -29,14 +29,17 @@ _RUNNER = "codex_cli"
 _QUOTA_AGE = timedelta(minutes=15)
 
 
-def _eligible_usage(account: Account, now: datetime) -> AccountUsage | None:
+def _eligible_usage(
+    account: Account, now: datetime, *, source_lock_held: bool = False
+) -> AccountUsage | None:
     usage = load_current_usage(account.id)
     if (
         account.id != _ACCOUNT
         or account.backend != "app-server"
         or usage is None
         or not _can_carry_model_observations(usage)
-        or usage.state_generation != load_state_generation(account.id)
+        or usage.state_generation
+        != load_state_generation(account.id, source_lock_held=source_lock_held)
         or not now - _QUOTA_AGE < usage.captured_at <= now
         or _main_pool_denied(usage)
         or usage.weekly is None
@@ -137,7 +140,7 @@ def prepare_hive_start_evidence(
     )
     with access:
         now = datetime.now(UTC)
-        usage = _eligible_usage(account, now)
+        usage = _eligible_usage(account, now, source_lock_held=verify_only)
         if usage is None:
             return "quota_unavailable"
         if not _matches_backend_account(usage, backend_account_sha256):
