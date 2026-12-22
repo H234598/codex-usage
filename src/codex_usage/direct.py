@@ -517,6 +517,31 @@ def auth_identity_for_account(account: Account) -> tuple[str | None, str | None]
     return auth_identity_from_file(Path(auth_json_path))
 
 
+def _auth_is_api_key_only(account: Account) -> bool:
+    """Recognize the explicit non-OAuth Codex credential format."""
+    auth_path = account.auth_json_path
+    if not isinstance(auth_path, str) or not auth_path:
+        return False
+    try:
+        raw, _ = read_auth_json_file(_expanded_auth_path(Path(auth_path)))
+        payload = loads_strict(raw)
+    except (DirectAuthError, ValueError):
+        return False
+    if not isinstance(payload, dict) or not payload.keys() <= {
+        "auth_mode", "OPENAI_API_KEY", "tokens", "last_refresh"
+    }:
+        return False
+    api_key = payload.get("OPENAI_API_KEY")
+    last_refresh = payload.get("last_refresh")
+    return (
+        payload.get("auth_mode") == "apikey"
+        and payload.get("tokens") is None
+        and isinstance(api_key, str)
+        and bool(api_key.strip())
+        and (last_refresh is None or isinstance(last_refresh, str))
+    )
+
+
 def auth_email_from_payload(
     payload: dict[str, Any],
     *,

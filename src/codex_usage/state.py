@@ -17,6 +17,7 @@ from .config import default_state_dir
 from .extractor import LOCAL_TZ
 from .json_utils import loads_strict
 from .models import (
+    MODEL_CAPABILITY_LIFETIMES,
     AccountStatus,
     AccountUsage,
     LimitWindow,
@@ -52,6 +53,7 @@ WINDOW_DURATIONS = {
     "thirty_day": 2_592_000,
 }
 MAX_MODEL_POOLS = 20
+MAX_MODEL_CAPABILITY_OBSERVATIONS = 512
 MAX_POOL_WINDOWS = 8
 MAX_RESET_FUTURE_SKEW_SECONDS = 5 * 60
 _PATH_TYPE = type(Path())
@@ -215,9 +217,16 @@ def _state_directory(path: object | None, default: Path) -> Path:
 def load_state_generation(
     account_id: str,
     directory: Path | None = None,
+    *,
+    source_lock_held: bool = False,
 ) -> int:
     _validate_snapshot_account_id(account_id)
     directory = _state_directory(directory, default_snapshot_dir())
+    if source_lock_held:
+        # State writers hold this Source lock before taking the account lock.
+        if not _source_lock_is_held(source_root_for_state_directory(directory)):
+            raise ValueError("state generation read requires held source lock")
+        return _load_state_generation_unlocked(account_id, directory)
     with account_state_lock(account_id):
         return _load_state_generation_unlocked(account_id, directory)
 
@@ -312,11 +321,80 @@ def _save_usage(
                 usage = merge_current_with_last_success(usage, existing)
         payload = usage.as_dict()
         payload["state_generation"] = usage.state_generation
+        if not preserve_existing_values:
+            observations = _model_observations_for_current(usage, existing)
+            if observations:
+                payload["model_capability_observations"] = observations
         text = json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False)
         if len(text.encode("utf-8")) > MAX_SNAPSHOT_BYTES:
             raise ValueError(f"snapshot file too large; max {MAX_SNAPSHOT_BYTES} bytes")
         write_private_text(path, text, label="snapshot path")
     return path
+
+
+def model_capability_observations_from_record(
+    payload: dict[str, Any], account_id: str
+) -> tuple[dict[str, object], ...]:
+    entries = payload.get("model_capability_observations", [])
+    if (
+        type(entries) is not list
+        or len(entries) > MAX_MODEL_CAPABILITY_OBSERVATIONS
+        or any(
+            type(entry) is not dict
+            or entry.get("account_id") != account_id
+            or type(entry.get("model_id")) is not str
+            or type(entry.get("runner_id")) is not str
+            for entry in entries
+        )
+    ):
+        raise ValueError("invalid model capability observations")
+    return tuple(entries)
+
+
+def _can_carry_model_observations(usage: AccountUsage) -> bool:
+    return (
+        usage.backend_used == "app-server"
+        and usage.backend_configured == "app-server"
+        and usage.status is AccountStatus.OK
+        and not usage.stale
+        and not usage.cache_invalidated
+        and usage.fallback_reason is None
+    )
+
+
+def _model_observations_for_current(
+    usage: AccountUsage, previous: AccountUsage | None
+) -> tuple[dict[str, object], ...]:
+    if not _can_carry_model_observations(usage):
+        return ()
+    incoming = usage.model_capability_observations
+    catalog = usage.model_capability_catalog
+    if (
+        previous is None
+        or catalog is None
+        or not _can_carry_model_observations(previous)
+        or previous.state_generation != usage.state_generation
+        or not backend_identity_matches(previous, usage)
+    ):
+        return incoming
+
+    kept = {}
+    for entry in previous.model_capability_observations:
+        model = entry["model_id"]
+        if model == usage.model_capability_probe or model not in catalog:
+            continue
+        observed = _optional_datetime(entry.get("catalog_observed_at"))
+        fresh_until = _optional_datetime(entry.get("catalog_fresh_until"))
+        if (
+            observed is not None
+            and fresh_until is not None
+            and observed <= usage.captured_at < fresh_until
+            and fresh_until - observed in MODEL_CAPABILITY_LIFETIMES
+        ):
+            kept[(model, entry["runner_id"])] = entry
+    for entry in incoming:
+        kept[(entry["model_id"], entry["runner_id"])] = entry
+    return tuple(kept[key] for key in sorted(kept))
 
 
 def _equal_capture_prefers_existing(
@@ -1181,10 +1259,8 @@ def usage_from_dict(payload: dict[str, Any]) -> AccountUsage:
         values_captured_at = None
         if status == AccountStatus.OK:
             status = AccountStatus.PARTIAL
-    if status == AccountStatus.LOGIN_REQUIRED:
-        # An expired login must never retain values that could be mistaken for
-        # a current, attributable limit observation. Transient backend errors
-        # intentionally keep stale values when cache invalidation is false.
+    if status in {AccountStatus.LOGIN_REQUIRED, AccountStatus.API_KEY}:
+        # Neither an expired login nor an API key establishes subscription quota.
         if any(
             value is not None
             for value in (five_hour, weekly, credits, main)
@@ -1224,8 +1300,13 @@ def usage_from_dict(payload: dict[str, Any]) -> AccountUsage:
         AccountStatus.LOGIN_REQUIRED,
     }:
         usage_resets = UsageResetState(None, False, False)
+    account_id = _snapshot_text(payload["account"], limit=64)
+    try:
+        observations = model_capability_observations_from_record(payload, account_id)
+    except ValueError:
+        observations = ()
     return AccountUsage(
-        account_id=_snapshot_text(payload["account"], limit=64),
+        account_id=account_id,
         label=_snapshot_text_or_default(
             payload.get("label"), payload["account"], limit=120
         ),
@@ -1266,6 +1347,7 @@ def usage_from_dict(payload: dict[str, Any]) -> AccountUsage:
         ),
         cache_invalidated=cache_invalidated,
         state_generation=state_generation,
+        model_capability_observations=observations,
     )
 
 
@@ -1277,6 +1359,19 @@ def merge_current_with_last_success(
         raise ValueError("current usage is invalid")
     if last_success is not None and not isinstance(last_success, AccountUsage):
         raise ValueError("last success usage is invalid")
+    if current.status == AccountStatus.API_KEY:
+        return replace(
+            current,
+            five_hour=None,
+            weekly=None,
+            credits=None,
+            main=None,
+            models=(),
+            values_captured_at=None,
+            usage_resets=UsageResetState(None, False, False),
+            stale=True,
+            cache_invalidated=True,
+        )
     if last_success is None:
         return current
     if _can_retain_reset_after_transient_error(current, last_success):

@@ -928,6 +928,46 @@ def test_runtime_rollback_rejects_replaced_previous_generation(
     assert current.watchdog == second.binding.watchdog
 
 
+def test_service_runtime_rollback_across_python_minor_versions(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    codex_usage, watchdog, _record = _write_recorded_distribution(tmp_path, monkeypatch)
+    executables = {
+        "codex-usage": str(codex_usage),
+        "codex-usage-integration-watchdog": str(watchdog),
+    }
+    monkeypatch.setattr(service_module.shutil, "which", executables.get)
+    executable = service_module._resolve_codex_usage()
+    first = service_module._materialize_service_runtime(executable)
+    service_module._commit_service_runtime(first)
+    root = tmp_path / "data" / "codex-usage-service-runtime-v2"
+    current = root / "current"
+    venv = current / "venv"
+    lib = venv / "lib"
+    current_abi = f"python{sys.version_info.major}.{sys.version_info.minor}"
+    previous_minor = sys.version_info.minor - 1
+    previous_abi = f"python{sys.version_info.major}.{previous_minor}"
+    (lib / current_abi).rename(lib / previous_abi)
+    config = venv / "pyvenv.cfg"
+    rows = config.read_text().splitlines()
+    rows = [
+        f"version = {sys.version_info.major}.{previous_minor}.7"
+        if row.startswith("version = ") else row
+        for row in rows
+    ]
+    config.write_text("\n".join(rows) + "\n")
+    before = service_module._service_runtime_binding(root, current)
+
+    second = service_module._materialize_service_runtime(executable)
+    assert (current / "venv" / "lib" / current_abi / "site-packages").is_dir()
+    service_module._rollback_service_runtime(second)
+
+    restored = service_module._service_runtime_binding(root, current)
+    assert restored.generation.inode == before.generation.inode
+    assert restored.pyvenv.payload == before.pyvenv.payload
+    assert (lib / previous_abi / "site-packages").is_dir()
+
+
 def test_runtime_and_units_rollback_without_retaining_new_generation(
     tmp_path,
     monkeypatch,

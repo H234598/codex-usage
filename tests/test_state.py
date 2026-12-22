@@ -2588,6 +2588,61 @@ def test_remove_account_state_deletes_current_snapshot_and_debug(tmp_path, monke
     assert not (debug_dir / "privat-last-ingest.json").exists()
 
 
+@pytest.mark.parametrize(
+    ("changes", "retained", "fresh_until"),
+    (
+        ({}, True, "2026-12-03T10:15:00Z"),
+        ({"model_capability_catalog": ()}, False, "2026-12-03T10:15:00Z"),
+        ({"model_capability_probe": "gpt-6-luna"}, False, "2026-12-03T10:15:00Z"),
+        ({"backend_account_id": "test-reactivated"}, False, "2026-12-03T10:15:00Z"),
+        ({"stale": True}, False, "2026-12-03T10:15:00Z"),
+        ({"captured_at": datetime(2026, 12, 3, 10, 15, tzinfo=UTC)}, False, "2026-12-03T10:15:00Z"),
+        ({"captured_at": datetime(2026, 12, 3, 10, 45, tzinfo=UTC)}, True, "2026-12-03T11:00:00Z"),
+        ({"captured_at": datetime(2026, 12, 3, 11, 0, tzinfo=UTC)}, False, "2026-12-03T11:00:00Z"),
+    ),
+)
+def test_current_save_keeps_only_fresh_observations_for_the_same_visible_model(
+    tmp_path, changes, retained, fresh_until
+):
+    observed = datetime(2026, 12, 3, 10, 0, tzinfo=UTC)
+    entry = {
+        "account_id": "test-account",
+        "model_id": "gpt-6-luna",
+        "runner_id": "codex_cli",
+        "catalog_observed_at": "2026-12-03T10:00:00Z",
+        "catalog_fresh_until": fresh_until,
+        "catalog_visible": True,
+        "meter_visible": True,
+        "runner_invocable": True,
+        "supported_in_api": True,
+    }
+    original = AccountUsage(
+        account_id="test-account",
+        label="Test",
+        captured_at=observed,
+        backend_configured="app-server",
+        backend_used="app-server",
+        backend_account_id="test-backend",
+        weekly=LimitWindow(name="weekly", percent=75, duration_seconds=604_800),
+        model_capability_observations=(entry,),
+    )
+    current = tmp_path / "current"
+    path = state_module.save_current_usage(original, current)
+    following = replace(
+        original,
+        **{
+            "captured_at": observed + timedelta(minutes=5),
+            "model_capability_observations": (),
+            "model_capability_catalog": ("gpt-6-luna",),
+            **changes,
+        },
+    )
+    state_module.save_current_usage(following, current)
+    assert json.loads(path.read_bytes()).get("model_capability_observations", []) == (
+        [entry] if retained else []
+    )
+
+
 def test_current_writer_and_remover_share_one_source_then_account_order(
     tmp_path,
     monkeypatch,
@@ -4093,6 +4148,27 @@ def test_login_required_merge_clears_credit_window():
     assert merged.credits is None
     assert merged.cache_invalidated is True
     assert merged.stale is True
+
+
+def test_api_account_never_restores_subscription_values():
+    subscription = AccountUsage(
+        account_id="work",
+        label="Work",
+        captured_at=datetime(2026, 8, 15, 10, tzinfo=UTC),
+        five_hour=LimitWindow(name="5h", remaining=75),
+        credits=LimitWindow(name="credits", remaining=35),
+        usage_resets=UsageResetState(2, True, False),
+    )
+    current = replace(subscription, status=AccountStatus.API_KEY)
+    merged = merge_current_with_last_success(current, subscription)
+
+    assert merged.status == AccountStatus.API_KEY
+    assert merged.main is None and merged.five_hour is None and merged.credits is None
+    assert merged.cache_invalidated and not merged.usage_resets.known
+    for payload in (current.as_dict(), merged.as_dict()):
+        assert payload["status"] == "api_key"
+        assert payload["five_hour"] is None and payload["credits"] is None
+        assert payload["usage_resets"]["known"] is False
 
 
 def test_transient_authenticated_error_retains_only_known_reset_count():

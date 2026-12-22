@@ -15,10 +15,16 @@ from threading import Event
 from typing import Any, cast
 
 from .account_lock import account_lock
-from .app_server import AppServerUnavailableError, fetch_account_usage_app_server
+from .app_server import (
+    HIVE_PROBE_MODELS,
+    AppServerUnavailableError,
+    fetch_account_usage_app_server,
+    is_bound_hive_sol_probe,
+)
 from .config import MAX_CONFIG_ACCOUNTS, AppConfig
 from .direct import (
     DirectAuthError,
+    _auth_is_api_key_only,
     _normalized_plan_type,
     auth_identity_changed,
     auth_identity_for_account,
@@ -129,19 +135,42 @@ def fetch_all(
     backend_override: str | None = None,
     auth_json_path: Path | None = None,
     save_snapshots: bool = False,
+    hive_model_probe: str | None = None,
+    hive_probe_account_sha256: str | None = None,
 ) -> list[AccountUsage]:
     if not isinstance(config, AppConfig):
         raise ValueError("config is invalid")
     _validated_interval_seconds(config.interval_seconds)
     auth_json_path = _validated_auth_json_path(auth_json_path)
     account_list = _bounded_account_list(accounts)
+    if hive_model_probe is not None and (
+        len(account_list) != 1
+        or (
+            hive_model_probe not in HIVE_PROBE_MODELS
+            and not is_bound_hive_sol_probe(
+                hive_model_probe, account_list[0].id, hive_probe_account_sha256,
+            )
+        )
+        or headed
+        or direct
+        or backend_override is not None
+        or auth_json_path is not None
+        or account_list[0].backend != "app-server"
+        or not save_snapshots
+    ):
+        raise ValueError("Hive model evidence requires one configured App Server account")
     # A single-account command must not bypass ambiguity detection by selecting
     # only one row from a configuration that contains a shared user identity.
     configured_accounts = _bounded_account_list(config.accounts)
     identity_scope = account_list if auth_json_path is not None else configured_accounts
+    api_key_only_accounts = frozenset(
+        account.id for account in identity_scope
+        if hive_model_probe is not None and _auth_is_api_key_only(account)
+    )
     ambiguous_direct_accounts = _ambiguous_direct_accounts(
-        identity_scope,
+        [account for account in identity_scope if account.id not in api_key_only_accounts],
         auth_json_path=auth_json_path,
+        require_resolved_auth=hive_model_probe is not None,
     )
     unattributed_direct_accounts = (
         _unattributed_direct_accounts(identity_scope)
@@ -152,6 +181,13 @@ def fetch_all(
         identity_scope,
         auth_json_path=auth_json_path,
     )
+    if hive_model_probe is not None and account_list[0].id in (
+        ambiguous_direct_accounts
+        | unattributed_direct_accounts
+        | shared_direct_auth_accounts
+        | api_key_only_accounts
+    ):
+        raise ValueError("Hive model evidence requires an unambiguous account identity")
     serial_fetch_required = _serial_fetch_required(
         account_list,
         headed=headed,
@@ -182,6 +218,11 @@ def fetch_all(
             auth_json_path=auth_json_path,
             global_lock_held=serial_fetch_required,
             reject_ambiguous_backend_identity=account.id in ambiguous_direct_accounts,
+            **({"hive_model_probe": hive_model_probe} if hive_model_probe else {}),
+            **(
+                {"hive_probe_account_sha256": hive_probe_account_sha256}
+                if hive_probe_account_sha256 is not None else {}
+            ),
         )
         try:
             current_state_generation = load_state_generation(account.id)
@@ -311,6 +352,7 @@ def _ambiguous_direct_accounts(
     accounts: list[Account],
     *,
     auth_json_path: Path | None = None,
+    require_resolved_auth: bool = False,
 ) -> frozenset[str]:
     ambiguous = set(_shared_direct_auth_accounts(accounts, auth_json_path=auth_json_path))
     if auth_json_path is None and _unattributed_direct_accounts(accounts):
@@ -338,9 +380,16 @@ def _ambiguous_direct_accounts(
             plan_type = None
         identities.append((account.id, user_id, account_id, plan_type))
     identity_account_ids = {account_id for account_id, *_ in identities}
-    unidentified_account_ids = (
-        configured_auth_account_ids - identity_account_ids - identity_lookup_failed
-    )
+    unidentified_account_ids = configured_auth_account_ids - identity_account_ids
+    if require_resolved_auth:
+        ambiguous.update(unidentified_account_ids)
+        if any(
+            account.backend in AUTHENTICATED_BACKENDS and not account.auth_json_path
+            for account in accounts
+        ):
+            ambiguous.update(configured_auth_account_ids)
+    else:
+        unidentified_account_ids -= identity_lookup_failed
     if len(configured_auth_account_ids) > 1 and unidentified_account_ids:
         # An opaque, identity-less auth file cannot prove which backend account
         # a direct response belongs to when multiple auth accounts are loaded.
@@ -472,6 +521,8 @@ def _fetch_one(
     auth_json_path: Path | None,
     global_lock_held: bool = False,
     reject_ambiguous_backend_identity: bool = False,
+    hive_model_probe: str | None = None,
+    hive_probe_account_sha256: str | None = None,
 ) -> AccountUsage:
     backend: object = None
     backend_used: object = None
@@ -500,13 +551,22 @@ def _fetch_one(
                 if backend == "app-server":
                     backend_used = "app-server"
                     try:
-                        usage = fetch_account_usage_app_server(account)
+                        usage = fetch_account_usage_app_server(
+                            account,
+                            **({"hive_model_probe": hive_model_probe} if hive_model_probe else {}),
+                            **(
+                                {"hive_probe_account_sha256": hive_probe_account_sha256}
+                                if hive_probe_account_sha256 is not None else {}
+                            ),
+                        )
                         return replace(
                             usage,
                             backend_configured=effective_backend,
                             backend_used="app-server",
                         )
                     except AppServerUnavailableError as exc:
+                        if hive_model_probe is not None:
+                            raise
                         backend_used = "direct"
                         if reject_ambiguous_backend_identity:
                             usage = fetch_account_usage_direct(

@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 
 from . import __version__
 from .account_lock import account_lock
+from .app_server import HIVE_PROBE_MODELS
 from .bridge import (
     MAX_INGEST_BYTES,
     ingest_and_save,
@@ -372,6 +373,7 @@ KNOWN_COMMANDS = {
     "masterjet",
     "google",
     "once",
+    "prepare-hive-start-evidence",
     "watch",
     "watchdog",
     "policy",
@@ -693,7 +695,28 @@ def _build_parser() -> argparse.ArgumentParser:
     once.add_argument("--direct", action="store_true", help="Ohne Browser ueber auth.json abrufen")
     once.add_argument("--backend", choices=SUPPORTED_BACKENDS)
     once.add_argument("--auth-json", type=Path, help="auth.json fuer direkten Abruf ueberschreiben")
+    once.add_argument(
+        "--hive-model-evidence",
+        choices=HIVE_PROBE_MODELS,
+        help="Einen kurzen Modellnachweis auf genau einem App-Server-Konto erfassen",
+    )
     once.set_defaults(func=_cmd_once)
+
+    hive_prepare = sub.add_parser(
+        "prepare-hive-start-evidence", help="Modellnachweis für einen GPT1/Sol-Start sichern"
+    )
+    hive_prepare.add_argument("--request-id", required=True)
+    hive_prepare.add_argument("--model")
+    hive_prepare.add_argument("--backend-account-sha256")
+    hive_prepare.add_argument("--verify-only", action="store_true")
+    hive_prepare.set_defaults(func=_cmd_prepare_hive_start_evidence)
+
+    hive_import = sub.add_parser(
+        "import-hive-v1-completion", help="Den bestätigten GPT1-Hive-Start übernehmen"
+    )
+    hive_import.add_argument("--approved-sha256", required=True)
+    hive_import.add_argument("--release-sha256", required=True)
+    hive_import.set_defaults(func=_cmd_import_hive_v1_completion)
 
     watch_cmd = sub.add_parser("watch", help="Alle 5 Minuten fortlaufend auslesen")
     watch_cmd.add_argument("--account", action="append", dest="account_ids")
@@ -1043,6 +1066,7 @@ def _build_parser() -> argparse.ArgumentParser:
     mode.add_argument("--dry-run", dest="apply", action="store_false")
     mode.add_argument("--apply", dest="apply", action="store_true")
     quarantine.set_defaults(apply=False)
+    quarantine.add_argument("--account", action="append", dest="account_ids")
     quarantine.add_argument("--format", choices=("table", "json"), default="table")
     quarantine.set_defaults(func=_cmd_state_maintenance)
 
@@ -2510,6 +2534,7 @@ def _cmd_once(args: argparse.Namespace) -> int:
     direct = bool(args.direct or args.auth_json or backend_override == "direct")
     if direct:
         _validate_direct_auth_mapping(accounts, args.auth_json)
+    hive_model_probe = getattr(args, "hive_model_evidence", None)
     usages = fetch_all(
         config,
         accounts,
@@ -2518,9 +2543,41 @@ def _cmd_once(args: argparse.Namespace) -> int:
         backend_override=backend_override,
         auth_json_path=args.auth_json,
         save_snapshots=True,
+        **({"hive_model_probe": hive_model_probe} if hive_model_probe else {}),
     )
     print(render_json(usages) if args.format == "json" else render_table(usages))
+    if hive_model_probe is not None and not any(
+        isinstance(usage, AccountUsage) and usage.model_capability_observations
+        for usage in usages
+    ):
+        print("Kein Hive-Modellnachweis erfasst.", file=sys.stderr)
+        return 2
     return 0 if _all_usage_results_valid(usages, (account.id for account in accounts)) else 2
+
+
+def _cmd_prepare_hive_start_evidence(args: argparse.Namespace) -> int:
+    from .hive_start_evidence import prepare_hive_start_evidence
+
+    status = prepare_hive_start_evidence(
+        load_config(args.config),
+        args.request_id,
+        model_id=args.model,
+        backend_account_sha256=args.backend_account_sha256,
+        verify_only=args.verify_only,
+    )
+    print(json.dumps({"status": status}))
+    return 0 if status in {"observed", "reused"} else 2
+
+
+def _cmd_import_hive_v1_completion(args: argparse.Namespace) -> int:
+    from .hive_v1_completion import import_hive_v1_completion
+
+    account = resolve_account(load_config(args.config), "GPT1")
+    if import_hive_v1_completion(account, args.approved_sha256, args.release_sha256):
+        print("GPT1-Modellnachweis übernommen.")
+    else:
+        print("Ein mindestens gleich aktueller GPT1-Modellnachweis liegt vor.")
+    return 0
 
 
 def _cmd_watch(args: argparse.Namespace) -> int:
@@ -2948,7 +3005,10 @@ def _cmd_service(args: argparse.Namespace) -> int:
 
 
 def _cmd_state_maintenance(args: argparse.Namespace) -> int:
-    report = quarantine_unconfigured_usage_state(config_path=args.config, apply=args.apply)
+    report = quarantine_unconfigured_usage_state(
+        config_path=args.config, apply=args.apply,
+        account_ids=tuple(args.account_ids) if args.account_ids else None,
+    )
     payload = {
         "applied": report.applied,
         "artifact_count": report.artifact_count,

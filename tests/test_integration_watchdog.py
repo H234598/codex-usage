@@ -3007,7 +3007,7 @@ def test_d372_child_source_lock_failure_reaches_watchdog_without_private_data(tm
         "integration publisher exited with rc=70; "
         "stderr_token=integration_snapshot_secure_io_failed; "
         "publisher_diagnostic=stage=source_lock exception=OSError "
-        "operation=lock_create_open errno=read_only_fs\n"
+        "operation=lock_existing_open errno=read_only_fs\n"
     )
 
 

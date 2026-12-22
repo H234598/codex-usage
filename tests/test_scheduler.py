@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import signal
 from contextlib import nullcontext
 from dataclasses import replace
@@ -441,6 +442,64 @@ def test_ambiguous_direct_accounts_detects_shared_users_with_distinct_accounts(
     )
 
     assert _ambiguous_direct_accounts(accounts) == frozenset({"privat", "work"})
+
+
+@pytest.mark.parametrize(
+    ("api_profile", "selected", "can_probe"),
+    [
+        ({"auth_mode": "apikey", "OPENAI_API_KEY": "synthetic-test-key"}, "ordinary", True),
+        ({"auth_mode": "apikey", "OPENAI_API_KEY": "synthetic-test-key"}, "api", False),
+        ({"auth_mode": "apikey", "OPENAI_API_KEY": "synthetic-test-key", "tokens": {}},
+         "ordinary", False),
+        ({"auth_mode": "chatgpt"}, "ordinary", False),
+        ({"auth_mode": "apikey", "OPENAI_API_KEY": ""}, "ordinary", False),
+        (None, "ordinary", False),
+        ("invalid auth JSON", "ordinary", False),
+    ],
+)
+def test_hive_model_evidence_distinguishes_api_only_profile(
+    tmp_path, monkeypatch, api_profile, selected, can_probe,
+):
+    api_auth = tmp_path / "api.json"
+    if api_profile is not None:
+        api_text = json.dumps(api_profile) if isinstance(api_profile, dict) else api_profile
+        api_auth.write_text(api_text)
+        api_auth.chmod(0o600)
+    ordinary = Account(
+        id="ordinary", label="Ordinary", backend="app-server",
+        profile_dir=str(tmp_path / "ordinary"), auth_json_path=str(tmp_path / "ordinary.json"),
+    )
+    api = replace(
+        ordinary, id="api", label="API", profile_dir=str(tmp_path / "api"),
+        auth_json_path=str(api_auth),
+    )
+    ordinary_identity = ("ordinary-user", "ordinary-account")
+    read_identity = scheduler_module.auth_identity_for_account
+    monkeypatch.setattr(
+        scheduler_module, "auth_identity_for_account",
+        lambda account: ordinary_identity if account.id == ordinary.id else read_identity(account),
+    )
+    monkeypatch.setattr(scheduler_module, "load_state_generation", lambda _account: 0)
+
+    def report_backend(*_args, **kwargs):
+        assert kwargs["hive_model_probe"] == "gpt-6-luna"
+        assert not kwargs["reject_ambiguous_backend_identity"]
+        raise RuntimeError("reached the qualified backend")
+
+    monkeypatch.setattr(scheduler_module, "_fetch_one", report_backend)
+    accounts = [ordinary, api]
+    account = ordinary if selected == ordinary.id else api
+    expected_error = RuntimeError if can_probe else ValueError
+    expected_message = (
+        "reached the qualified backend" if can_probe else "requires an unambiguous"
+    )
+    with pytest.raises(expected_error, match=expected_message):
+        fetch_all(
+            AppConfig(accounts=accounts), [account],
+            hive_model_probe="gpt-6-luna", save_snapshots=True,
+        )
+    if isinstance(api_profile, dict):
+        assert _ambiguous_direct_accounts(accounts) == {"ordinary", "api"}
 
 
 def test_ambiguous_direct_accounts_allows_local_aliases_of_same_account(monkeypatch):

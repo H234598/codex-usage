@@ -53,6 +53,7 @@ def _real_entrypoint_layout_for_process_contract(tmp_path: Path) -> tuple[
 ]:
     """Install an attested, fully real producer release in hermetic test roots."""
     from codex_usage.integration_installer import install_release
+    from codex_usage.source_lock import source_lock
 
     data_home = tmp_path / "data"
     state_home = tmp_path / "state"
@@ -63,6 +64,9 @@ def _real_entrypoint_layout_for_process_contract(tmp_path: Path) -> tuple[
     (data_home / "codex-usage" / "current").mkdir(parents=True, mode=0o700)
     (data_home / "codex-usage").chmod(0o700)
     (data_home / "codex-usage" / "current").chmod(0o700)
+    # In production the Source owner provisions the lock before a read-only publish.
+    with source_lock(data_home / "codex-usage"):
+        pass
     release = install_release(
         source_root=_private_source_copy_for_process_contract(tmp_path),
         state_home=state_home,
@@ -246,6 +250,7 @@ def _environment(tmp_path: Path) -> dict[str, str]:
         state_home / "codex-usage/integration",
     ):
         path.chmod(0o700)
+    (data_home / "codex-usage" / ".source-lock-v2").touch(mode=0o600)
     authority_source = (
         state_home
         / "codex-usage"
@@ -572,6 +577,67 @@ def test_execute_rejects_argv_iterator_failure_before_source(tmp_path):
     )
 
     assert result == type(result)(64, b"", b"integration_snapshot_invalid_arguments\n")
+
+
+def test_execute_reuses_read_only_source_lock_exclusively(tmp_path, monkeypatch):
+    """The publisher must work with a read-only source mount and exclude writers."""
+    import errno
+    import fcntl
+
+    from codex_usage import integration_entrypoint
+
+    environ = _environment(tmp_path)
+    lock_path = Path(environ["XDG_DATA_HOME"]) / "codex-usage" / ".source-lock-v2"
+    identity = lock_path.stat()
+    real_open = os.open
+    verified = []
+
+    def no_source_write(path, flags, *args, **kwargs):
+        if path == lock_path and (flags & os.O_ACCMODE != os.O_RDONLY or flags & os.O_CREAT):
+            raise OSError(errno.EROFS, "read-only source mount")
+        return real_open(path, flags, *args, **kwargs)
+
+    def verifier(*_args):
+        contender = real_open(lock_path, os.O_RDONLY)
+        try:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(contender)
+        verified.append(True)
+        raise RuntimeError("stop after verifying the held source lock")
+
+    monkeypatch.setattr(os, "open", no_source_write)
+    result = integration_entrypoint.execute(
+        ["integration-snapshot", "--schema", "2", "--format", "json"],
+        environ=environ,
+        expected_entrypoint_path=_expected_entrypoint(tmp_path),
+        verifier=verifier,
+        clock=lambda: datetime(2026, 8, 15, 10, 5, tzinfo=UTC),
+    )
+
+    assert verified == [True], result.stderr
+    assert result.exit_code == 69
+    assert lock_path.stat().st_ino == identity.st_ino
+    assert lock_path.stat().st_mtime_ns == identity.st_mtime_ns
+
+
+def test_execute_does_not_create_missing_source_lock(tmp_path):
+    from codex_usage import integration_entrypoint
+
+    environ = _environment(tmp_path)
+    lock_path = Path(environ["XDG_DATA_HOME"]) / "codex-usage" / ".source-lock-v2"
+    lock_path.unlink()
+    result = integration_entrypoint.execute(
+        ["integration-snapshot", "--schema", "2", "--format", "json"],
+        environ=environ,
+        expected_entrypoint_path=_expected_entrypoint(tmp_path),
+        verifier=lambda *_: pytest.fail("must not verify or publish without a lock"),
+        clock=lambda: datetime(2026, 8, 15, 10, 5, tzinfo=UTC),
+    )
+
+    assert result.exit_code != 0
+    assert not lock_path.exists()
 
 
 def test_execute_verifies_before_and_after_then_publishes_once(tmp_path, monkeypatch):
@@ -914,7 +980,7 @@ def test_d372_source_lock_result_has_complete_fixed_pair(tmp_path, monkeypatch):
     assert result.stdout == b""
     assert result.stderr == (
         b"integration_snapshot_secure_io_failed\n"
-        b"stage=source_lock exception=OSError operation=lock_create_open errno=read_only_fs\n"
+        b"stage=source_lock exception=OSError operation=lock_existing_open errno=read_only_fs\n"
     )
 
 
@@ -1210,6 +1276,39 @@ def test_execute_maps_busy_lock_to_retryable_error(tmp_path, monkeypatch):
     )
 
 
+def test_service_lock_wait_uses_one_budget_without_reaching_publication(tmp_path, monkeypatch):
+    from codex_usage import integration_entrypoint
+
+    times = iter((0.0, 0.0, 25.0))
+    monkeypatch.setattr(
+        integration_entrypoint, "time", types.SimpleNamespace(monotonic=lambda: next(times))
+    )
+
+    @contextmanager
+    def source(root, *, timeout_seconds, create_lock):
+        assert root == tmp_path / "data" / "codex-usage"
+        assert timeout_seconds == 30.0 and create_lock is False
+        yield
+
+    @contextmanager
+    def evidence(*, timeout_seconds, create, **_kwargs):
+        assert timeout_seconds == 5.0 and create is False
+        raise IntegrationBusy()
+        yield
+
+    monkeypatch.setattr(integration_entrypoint, "source_lock", source)
+    monkeypatch.setattr(integration_entrypoint, "evidence_lock_set", evidence)
+    result = integration_entrypoint.execute(
+        ARGV,
+        environ=_environment(tmp_path),
+        clock=lambda: pytest.fail("no evidence clock before both locks"),
+        expected_entrypoint_path=_expected_entrypoint(tmp_path),
+        verifier=lambda *_: pytest.fail("no attestation or publication after busy lock"),
+        wait_for_transient_locks=True,
+    )
+    assert result == integration_entrypoint.CommandResult(75, b"", b"integration_snapshot_busy\n")
+
+
 @pytest.mark.parametrize(
     "timezone",
     [
@@ -1316,13 +1415,24 @@ def test_execute_rejects_clock_with_failing_tzinfo_before_source_read(tmp_path, 
     )
 
 
-def test_execute_exports_tracker_evidence_from_bounded_history_series(tmp_path, monkeypatch):
-    from codex_usage import integration_entrypoint
+@pytest.mark.parametrize("keep_wal", [False, True])
+@pytest.mark.parametrize("matching_reset", [False, True])
+def test_execute_exports_tracker_evidence_from_bounded_history_series(
+    tmp_path, monkeypatch, keep_wal, matching_reset,
+):
+    import errno
+    from tempfile import TemporaryDirectory
+    from types import SimpleNamespace
+
+    from codex_usage import integration_entrypoint, private_io
     from codex_usage.history import HistoryStore, UsageSample
     from codex_usage.models import AccountUsage, LimitWindow
 
     environ = _environment(tmp_path)
     paths = integration_entrypoint._runtime_paths(environ)
+    monkeypatch.setenv("XDG_STATE_HOME", str(paths.state_home))
+    owner = SimpleNamespace(pw_dir=str(tmp_path))
+    monkeypatch.setattr(private_io, "pwd", SimpleNamespace(getpwuid=lambda _uid: owner))
     now = NOW
     reset_at = now + timedelta(hours=2)
     points = (
@@ -1330,28 +1440,35 @@ def test_execute_exports_tracker_evidence_from_bounded_history_series(tmp_path, 
         (now - timedelta(minutes=15), 20),
         (now, 30),
     )
-    with HistoryStore(paths.history_path) as store:
-        store.record_many(
-            tuple(
-                UsageSample(
-                    account_id="alpha",
-                    pool="main",
-                    window_seconds=18_000,
-                    captured_at=captured_at,
-                    used_percent=used_percent,
-                    reset_at=reset_at,
-                    reset_generation=reset_at.isoformat(),
-                    source="test",
-                )
-                for captured_at, used_percent in points
+    store = HistoryStore(paths.history_path)
+    store.record_many(
+        tuple(
+            UsageSample(
+                account_id="alpha",
+                pool="main",
+                window_seconds=18_000,
+                captured_at=captured_at,
+                used_percent=used_percent,
+                reset_at=reset_at,
+                reset_generation=reset_at.isoformat(),
+                source="test",
             )
+            for captured_at, used_percent in points
         )
+    )
+    if not keep_wal:
+        store.close()
+    suffixes = ("", "-wal", "-shm")
+    files = tuple(Path(f"{paths.history_path}{suffix}") for suffix in suffixes)
+    before = tuple(path.read_bytes() if path.exists() else None for path in files)
+    assert (before[1] is not None) == keep_wal
+    current_reset = reset_at if matching_reset else reset_at + timedelta(minutes=2)
     usage = AccountUsage(
         account_id="alpha",
         label="Alpha",
         captured_at=now,
         five_hour=LimitWindow(
-            name="5h", remaining=70, reset_at=reset_at, duration_seconds=18_000
+            name="5h", remaining=70, reset_at=current_reset, duration_seconds=18_000
         ),
     )
     monkeypatch.setattr(
@@ -1365,21 +1482,125 @@ def test_execute_exports_tracker_evidence_from_bounded_history_series(tmp_path, 
         lambda *args, **kwargs: None,
     )
 
-    result = integration_entrypoint.execute(
-        ARGV,
-        environ=environ,
-        clock=lambda: now,
-        expected_entrypoint_path=_expected_entrypoint(tmp_path),
-        verifier=lambda *_: _verified_manifest(tmp_path),
+    real_open = os.open
+    scratch = tmp_path / "history-scratch"
+    scratch.mkdir(mode=0o700)
+    monkeypatch.setattr(
+        integration_entrypoint,
+        "TemporaryDirectory",
+        lambda *, prefix, dir: TemporaryDirectory(prefix=prefix, dir=scratch),
     )
+    attested_parent = paths.integration_dir.stat().st_ctime_ns
+
+    def verifier(*_args):
+        assert paths.integration_dir.stat().st_ctime_ns == attested_parent
+        return _verified_manifest(tmp_path)
+
+    def no_source_write(path, flags, *args, **kwargs):
+        if (
+            isinstance(path, (str, Path))
+            and Path(path).is_relative_to(paths.history_path.parent)
+            and (flags & os.O_ACCMODE != os.O_RDONLY or flags & os.O_CREAT)
+        ):
+            raise OSError(errno.EROFS, "read-only history source")
+        return real_open(path, flags, *args, **kwargs)
+
+    try:
+        with monkeypatch.context() as source_mount:
+            source_mount.setattr(os, "open", no_source_write)
+            result = integration_entrypoint.execute(
+                ARGV,
+                environ=environ,
+                clock=lambda: now,
+                expected_entrypoint_path=_expected_entrypoint(tmp_path),
+                verifier=verifier,
+            )
+        assert tuple(path.read_bytes() if path.exists() else None for path in files) == before
+        assert not tuple(scratch.iterdir())
+    finally:
+        store.close()
 
     assert result.exit_code == 0
     document = json.loads(result.stdout)
     evidence = document["accounts"][0]["tracker_evidence"]
+    assert document["accounts"][0]["limits"][0]["remaining_percent"] == 70
+    if not matching_reset:
+        assert evidence == []
+        return
     assert evidence[0]["pool"] == "main"
     assert evidence[0]["limit_window_seconds"] == 18_000
     assert evidence[0]["sample_count"] == 3
     assert evidence[0]["coverage"] == "complete"
+
+
+def test_real_entrypoint_publishes_mixed_accounts_without_authorizing_api_quota(tmp_path):
+    from codex_usage import integration_entrypoint
+    from codex_usage.integration_attestation import verify_active_manifest_at
+    from codex_usage.integration_evidence import read_current_generation_bundle
+    from codex_usage.integration_pool_authority import serialize_pool_authority_source
+    from codex_usage.models import AccountUsage, LimitWindow
+    from codex_usage.private_io import write_private_text
+
+    environ, entrypoint, pointer = _real_entrypoint_layout_for_process_contract(tmp_path)
+    state_home = Path(environ["XDG_STATE_HOME"])
+    data_home = Path(environ["XDG_DATA_HOME"])
+    current = data_home / "codex-usage/current"
+    for account in ("api", "subscription"):
+        payload = AccountUsage(
+            account_id=account,
+            label=account,
+            captured_at=NOW,
+            five_hour=LimitWindow(name="5h", remaining=75, duration_seconds=18_000),
+            backend_configured="app-server",
+            backend_used="app-server",
+        ).as_dict()
+        payload["state_generation"] = 0
+        if account == "api":
+            payload.update(status="api_key", cache_invalidated=True, api_credit_balance=12.75)
+        write_private_text(
+            current / f"{account}.json", json.dumps(payload), label="synthetic state",
+        )
+
+    fixture = Path(__file__).parent / "fixtures/pool_authority_v2/source-v2-positive.json"
+    source = json.loads(fixture.read_bytes())
+    [authority] = source["authorities"]
+    source["authorities"] = [
+        dict(authority, account_id=account, allowed_model_families=["sol"])
+        for account in ("api", "subscription")
+    ]
+    write_private_text(
+        pointer.with_name("pool-authority-source-v2.json"),
+        serialize_pool_authority_source(source).decode("utf-8"),
+        label="synthetic authority",
+    )
+
+    result = integration_entrypoint.execute(
+        ARGV,
+        environ=environ,
+        clock=lambda: NOW,
+        expected_entrypoint_path=entrypoint,
+        verifier=lambda state, data, path: verify_active_manifest_at(
+            state_home=state, data_home=data, expected_entrypoint_path=path,
+        ),
+    )
+
+    assert result.exit_code == 0, result.stderr
+    assert pointer.is_file()
+    api, subscription = json.loads(result.stdout)["accounts"]
+    assert api["status"] == "api_key"
+    assert api["limits"] == [] and api["tracker_evidence"] == []
+    assert subscription["limits"][0]["remaining_percent"] == 75
+    bundle, outcome = read_current_generation_bundle(
+        state_home=state_home, data_home=data_home, expected_entrypoint_path=entrypoint, now=NOW,
+    )
+    assert bundle is not None, outcome
+    api_authority, subscription_authority = bundle.pool_authority["authorities"]
+    assert api_authority["account_id"] == "api"
+    assert api_authority["hive_available"] is False
+    assert api_authority["persistent_leadership_eligible"] is False
+    assert api_authority["long_running_leadership_eligible"] is False
+    assert subscription_authority["account_id"] == "subscription"
+    assert subscription_authority["hive_available"] is True
 
 
 def test_real_entrypoint_source_lock_serializes_history_writer_and_fails_closed_prelock(
@@ -1496,6 +1717,75 @@ def test_real_entrypoint_source_lock_serializes_history_writer_and_fails_closed_
                 process.join(5)
 
 
+def test_service_entrypoint_waits_for_a_short_real_source_lock_collision(
+    tmp_path: Path,
+) -> None:
+    from codex_usage import integration_entrypoint
+    from codex_usage.integration_attestation import verify_active_manifest_at
+
+    environ, expected, pointer = _real_entrypoint_layout_for_process_contract(tmp_path)
+    ctx = multiprocessing.get_context("fork")
+    release, held, attempted = ctx.Event(), ctx.Event(), ctx.Event()
+    writer_result, publication = ctx.Queue(), ctx.Queue()
+
+    def publish() -> None:
+        original_lock = integration_entrypoint.source_lock
+
+        @contextmanager
+        def watch_lock(*args, **kwargs):
+            attempted.set()
+            with original_lock(*args, **kwargs) as binding:
+                yield binding
+
+        def verify(state_home, data_home, _entrypoint):
+            return verify_active_manifest_at(
+                state_home=state_home, data_home=data_home, expected_entrypoint_path=expected
+            )
+
+        os.environ.update(environ)
+        integration_entrypoint.source_lock = watch_lock
+        integration_entrypoint._default_verifier = lambda: verify
+        output, errors = sys.stdout, sys.stderr
+        captured = io.BytesIO()
+        try:
+            sys.stdout = types.SimpleNamespace(buffer=io.BytesIO())
+            sys.stderr = types.SimpleNamespace(buffer=captured)
+            code = integration_entrypoint.main(ARGV)
+        finally:
+            sys.stdout, sys.stderr = output, errors
+        publication.put((code, captured.getvalue()))
+
+    history = Path(environ["XDG_DATA_HOME"]) / "codex-usage" / "usage-history.sqlite3"
+    writer = ctx.Process(
+        target=_write_history_then_hold_source_lock_in_process,
+        args=(str(history), held, release, writer_result),
+    )
+    producer = ctx.Process(target=publish)
+    writer.start()
+    try:
+        assert held.wait(15), "fixture writer did not acquire the real source lock"
+        baseline = pointer.read_bytes() if pointer.exists() else None
+        producer.start()
+        assert attempted.wait(15), "service never attempted the real source lock"
+        with pytest.raises(queue.Empty):
+            publication.get(timeout=0.3)
+        assert (pointer.read_bytes() if pointer.exists() else None) == baseline
+        release.set()
+        _join_process_or_fail(writer, label="short-lived source writer")
+        _join_process_or_fail(producer, label="service publisher")
+        assert writer_result.get(timeout=2) == ("ok", 1)
+        assert publication.get(timeout=2) == (0, b"")
+        assert pointer.is_file() and pointer.read_bytes() != baseline
+    finally:
+        release.set()
+        for process in (writer, producer):
+            if process.pid is not None and process.is_alive():
+                process.join(1)
+            if process.pid is not None and process.is_alive():
+                process.terminate()
+                process.join(5)
+
+
 def test_real_entrypoint_rejects_raw_current_disk_drift_before_pointer(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -1508,12 +1798,15 @@ def test_real_entrypoint_rejects_raw_current_disk_drift_before_pointer(
     """
     from codex_usage import integration_entrypoint, integration_evidence
     from codex_usage.integration_attestation import verify_active_manifest_at
-    from codex_usage.models import AccountUsage
+    from codex_usage.integration_pool_authority import parse_pool_authority_projection
+    from codex_usage.models import AccountUsage, LimitWindow
     from codex_usage.state import save_current_usage
 
     environ, expected_entrypoint, pointer_path = _real_entrypoint_layout_for_process_contract(
         tmp_path
     )
+    for key, value in environ.items():
+        monkeypatch.setenv(key, value)
     current_dir = Path(environ["XDG_DATA_HOME"]) / "codex-usage" / "current"
     authority_source = (
         Path(environ["XDG_STATE_HOME"])
@@ -1552,12 +1845,28 @@ def test_real_entrypoint_rejects_raw_current_disk_drift_before_pointer(
         ).encode("ascii")
     )
     authority_source.chmod(0o600)
+    observation = {
+        "account_id": "alpha",
+        "catalog_observed_at": "2026-08-15T10:00:00Z",
+        "catalog_fresh_until": "2026-08-15T11:00:00Z",
+        "catalog_visible": True,
+        "meter_visible": True,
+        "model_id": "gpt-6-sol",
+        "runner_id": "codex_cli",
+        "runner_invocable": True,
+        "supported_in_api": True,
+    }
     original = AccountUsage(
         account_id="alpha",
         label="Alpha",
         captured_at=NOW,
-        backend_configured="direct",
-        backend_used="direct",
+        backend_configured="app-server",
+        backend_used="app-server",
+        weekly=LimitWindow(
+            name="weekly", percent=75.0, duration_seconds=604_800,
+            reset_at=NOW + timedelta(days=1),
+        ),
+        model_capability_observations=(observation,),
     )
     current_file = save_current_usage(original, current_dir)
 
@@ -1577,6 +1886,16 @@ def test_real_entrypoint_rejects_raw_current_disk_drift_before_pointer(
     )
     assert baseline.exit_code == 0
     old_pointer = pointer_path.read_bytes()
+    generation_id = integration_evidence.parse_pointer(old_pointer).current_generation_id
+    generation = pointer_path.parent / "generations" / generation_id
+    authority_bytes = (generation / "pool-authority-v2.json").read_bytes()
+    authority = parse_pool_authority_projection(authority_bytes)
+    assert authority["pool_authority_schema_version"] == 3
+    assert authority["model_capabilities"]["entries"] == [observation]
+    binding = integration_evidence.parse_binding(
+        (generation / "account-usage-v2.binding.json").read_bytes()
+    )
+    assert binding.pool_authority_sha256 == hashlib.sha256(authority_bytes).hexdigest()
     old_item = current_file.stat()
     old_digest = hashlib.sha256(current_file.read_bytes()).hexdigest()
 

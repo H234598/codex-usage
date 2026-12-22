@@ -1993,6 +1993,26 @@ def test_quarantine_unconfigured_usage_state_moves_complete_foreign_bundles_atom
     assert stat.S_IMODE(audit_path.stat().st_mode) == 0o600
 
 
+def test_quarantine_only_selected_unconfigured_bundles(tmp_path, monkeypatch):
+    config_path, data_home, state_home = _prepared_state(tmp_path, monkeypatch)
+    root = data_home / "codex-usage"
+    selected, *others = sorted(_FOREIGN_IDS)
+    options = dict(config_path=config_path, data_home=data_home, state_home=state_home)
+    with pytest.raises(ValueError, match="cannot quarantine a configured account"):
+        quarantine_unconfigured_usage_state(
+            **options, account_ids=(selected, sorted(_D296_IDS)[0]), apply=True,
+        )
+
+    preview = quarantine_unconfigured_usage_state(**options, account_ids=(selected,))
+    report = quarantine_unconfigured_usage_state(**options, account_ids=(selected,), apply=True)
+
+    assert preview.audit_sha256 == report.audit_sha256
+    assert report.quarantined_account_ids == (selected,)
+    assert report.artifact_count == 5
+    assert not (root / "current" / f"{selected}.json").exists()
+    assert all((root / "current" / f"{account}.json").is_file() for account in others)
+
+
 def test_quarantine_unconfigured_usage_state_rejects_invalid_owner_source_without_state_mutation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
