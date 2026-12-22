@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 from dataclasses import replace
@@ -128,6 +129,19 @@ def _write_current_fixture(current_dir: Path, usage: AccountUsage) -> Path:
     path = current_dir / f"{usage.account_id}.json"
     write_private_text(path, json.dumps(payload, sort_keys=True), label="synthetic state")
     return path
+
+
+@pytest.mark.parametrize("denial", ({"allowed": False}, {"limit_reached": True}))
+def test_snapshot_marks_denied_ordinary_usage_partial_with_observed_limit(denial):
+    usage = _usage("alpha")
+    usage = replace(usage, main=replace(usage.main, **denial))
+
+    [account] = snapshot_module.build_schema2_document((usage,), generated_at=GENERATED)[
+        "accounts"
+    ]
+
+    assert account["status"] == "partial"
+    assert account["limits"][0]["remaining_percent"] == 75.0
 
 
 def _cache_path(tmp_path: Path) -> Path:
@@ -2208,6 +2222,82 @@ def test_current_snapshot_binds_record_and_generation_sidecar(tmp_path):
         ],
         "source_input_binding_schema_version": 1,
     }
+
+
+def test_current_snapshot_accepts_api_accounts_without_exporting_quota(tmp_path):
+    current = tmp_path / "current"
+    _write_current_fixture(current, _usage("subscription"))
+    api_path = current / "api.json"
+    api_payload = _usage("api").as_dict()
+    api_payload.update(
+        status="api_key",
+        state_generation=0,
+        api_credit_balance=12.75,
+        usage_resets={"available": 3, "known": True, "redeem_capability": False},
+    )
+    write_private_text(api_path, json.dumps(api_payload), label="synthetic API state")
+
+    snapshot = snapshot_module.read_current_usage_records_with_binding(current)
+
+    assert [record.account_id for record in snapshot.records] == ["api", "subscription"]
+    api, subscription = snapshot.usages
+    assert api.status.value == "api_key"
+    assert api.cache_invalidated
+    assert api.main is None and api.credits is None and api.models == ()
+    assert not api.usage_resets.known
+    assert subscription.status == AccountStatus.OK
+    exported = snapshot_module.serialize_schema2_document(
+        snapshot_module.build_schema2_document(snapshot.usages, generated_at=GENERATED)
+    )
+    api_export, subscription_export = json.loads(exported)["accounts"]
+    assert api_export["status"] == "api_key"
+    assert api_export["limits"] == []
+    assert api_export["tracker_evidence"] == []
+    assert b"api_credit_balance" not in exported
+    assert subscription_export["limits"][0]["remaining_percent"] == 75.0
+
+
+def test_current_snapshot_keeps_fresh_runner_observations_in_bound_inputs(tmp_path):
+    from codex_usage.integration_snapshot import read_current_usage_records_with_binding
+    from codex_usage.models import AccountUsage
+    from codex_usage.state import save_current_usage
+
+    root = tmp_path / "codex-usage"
+    root.mkdir(mode=0o700)
+    current = root / "current"
+    observation = {
+        "account_id": "alpha",
+        "catalog_observed_at": "2026-08-15T10:00:00Z",
+        "catalog_fresh_until": "2026-08-15T10:15:00Z",
+        "catalog_visible": True,
+        "meter_visible": True,
+        "model_id": "gpt-6-luna",
+        "runner_id": "codex_cli",
+        "runner_invocable": True,
+        "supported_in_api": True,
+    }
+    record = save_current_usage(
+        AccountUsage(
+            account_id="alpha",
+            label="Alpha",
+            captured_at=GENERATED,
+            backend_configured="app-server",
+            backend_used="app-server",
+            weekly=LimitWindow(name="weekly", percent=75.0, duration_seconds=604_800),
+            model_capability_observations=(observation,),
+        ),
+        current,
+    )
+    snapshot = read_current_usage_records_with_binding(current)
+
+    assert snapshot.model_capabilities_at(GENERATED) == {
+        "capability_schema_version": 1,
+        "entries": [observation],
+    }
+    assert snapshot.model_capabilities_at(GENERATED + timedelta(minutes=15)) is None
+    assert snapshot.records[0].current_file.sha256 == hashlib.sha256(
+        record.read_bytes()
+    ).hexdigest()
 
 
 def test_bound_current_snapshot_rejects_same_uid_b_to_a_restore(

@@ -10,7 +10,10 @@ import signal
 import subprocess
 import threading
 import time
+from collections.abc import Callable
+from dataclasses import replace
 from datetime import UTC, datetime
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
@@ -31,7 +34,7 @@ from .direct import (
 )
 from .extractor import LOCAL_TZ
 from .json_utils import loads_strict
-from .models import Account, AccountStatus, AccountUsage, LimitWindow
+from .models import MODEL_CAPABILITY_TTL, Account, AccountStatus, AccountUsage, LimitWindow
 from .usage_limits import parse_app_server_usage_pools
 from .usage_resets import parse_usage_resets
 
@@ -44,6 +47,22 @@ APP_SERVER_MAX_MESSAGES = 100
 APP_SERVER_STDERR_BYTES = 4096
 APP_SERVER_READER_JOIN_TIMEOUT_SECONDS = 2
 TOKEN_REFRESH_WINDOW_SECONDS = 15 * 60
+HIVE_PROBE_MODELS = ("gpt-6-luna", "gpt-6-sol", "gpt-6.2-sol")
+HIVE_SOL_PROBE_MODELS = tuple(model for model in HIVE_PROBE_MODELS if model.endswith("-sol"))
+_HIVE_PROBE_REPLY = "OK"
+_HIVE_SOL_REVISION = re.compile(r"gpt-[0-9]+(?:\.[0-9]+)*-sol")
+_HIVE_ACCOUNT_DIGEST = re.compile(r"[a-f0-9]{64}")
+
+
+def is_bound_hive_sol_probe(model: object, account_id: str, account_sha256: object) -> bool:
+    return (
+        account_id == "GPT1"
+        and type(account_sha256) is str
+        and _HIVE_ACCOUNT_DIGEST.fullmatch(account_sha256) is not None
+        and type(model) is str
+        and len(model) <= 128
+        and _HIVE_SOL_REVISION.fullmatch(model) is not None
+    )
 
 
 class AppServerError(Exception):
@@ -80,9 +99,17 @@ def fetch_account_usage_app_server(
     *,
     timeout_seconds: int | float = APP_SERVER_TIMEOUT_SECONDS,
     codex_command: str | None = None,
+    hive_model_probe: str | None = None,
+    hive_probe_account_sha256: str | None = None,
 ) -> AccountUsage:
     if not isinstance(account, Account):
         raise ValueError("account is invalid")
+    if (
+        hive_model_probe is not None
+        and hive_model_probe not in HIVE_PROBE_MODELS
+        and not is_bound_hive_sol_probe(hive_model_probe, account.id, hive_probe_account_sha256)
+    ):
+        raise ValueError("unsupported Hive probe model")
     captured_at = datetime.now(tz=LOCAL_TZ)
     try:
         (
@@ -95,6 +122,12 @@ def fetch_account_usage_app_server(
         ) = _auth_context(account)
         if not (auth_user_id_before or auth_account_id_before):
             raise DirectAuthError("auth.json has no account identity")
+        def verify_probe_account() -> None:
+            if hive_probe_account_sha256 is not None:
+                _require_probe_account(_auth_context(account)[3], hive_probe_account_sha256)
+
+        if hive_probe_account_sha256 is not None:
+            _require_probe_account(auth_account_id_before, hive_probe_account_sha256)
         refresh = _should_refresh(auth_metadata.get("auth_access_expires_at"), now=captured_at)
         payload = _read_rate_limits(
             auth_path.parent,
@@ -103,6 +136,9 @@ def fetch_account_usage_app_server(
             codex_command=codex_command,
             expected_plan_type=auth_plan_type_before,
             expected_email=auth_email_before,
+            expected_account_id=auth_account_id_before,
+            hive_model_probe=hive_model_probe,
+            **({"before_probe": verify_probe_account} if hive_probe_account_sha256 else {}),
         )
         (
             _,
@@ -130,6 +166,8 @@ def fetch_account_usage_app_server(
             captured_at=captured_at,
             model_ids=payload.get("_model_ids", ()),
         )
+        if main is not None and _ordinary_usage_denied(payload):
+            main = replace(main, allowed=False)
         has_dynamic_usage = bool(
             main and main.has_valid_usage
         )
@@ -138,6 +176,7 @@ def fetch_account_usage_app_server(
             if has_dynamic_usage
             else AccountStatus.PARTIAL
         )
+        observation = payload.get("_hive_model_probe")
         return AccountUsage(
             account_id=account.id,
             label=account.label,
@@ -166,6 +205,13 @@ def fetch_account_usage_app_server(
             backend_used=APP_SERVER_BACKEND,
             backend_user_id=auth_user_id,
             backend_account_id=auth_account_id,
+            model_capability_observations=(
+                ({**observation, "account_id": account.id},)
+                if observation is not None
+                else ()
+            ),
+            model_capability_catalog=payload.get("_visible_model_ids"),
+            model_capability_probe=hive_model_probe,
         )
     except (DirectAuthError, AppServerAuthError) as exc:
         return AccountUsage(
@@ -234,6 +280,11 @@ def _auth_context(
     )
 
 
+def _require_probe_account(account_id: str | None, approved_sha256: str) -> None:
+    if not account_id or sha256(account_id.encode()).hexdigest() != approved_sha256:
+        raise AppServerAuthError("Codex auth differs from the approved Hive probe account")
+
+
 def _read_rate_limits(
     codex_home: Path,
     *,
@@ -242,6 +293,9 @@ def _read_rate_limits(
     codex_command: str | None,
     expected_plan_type: str | None,
     expected_email: str | None,
+    expected_account_id: str | None = None,
+    hive_model_probe: str | None = None,
+    before_probe: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     _validate_codex_home(codex_home)
     command = _resolve_codex(codex_command)
@@ -262,7 +316,8 @@ def _read_rate_limits(
                         "name": "codex_usage",
                         "title": "codex-usage",
                         "version": __version__,
-                    }
+                    },
+                    **({"capabilities": {"experimentalApi": True}} if hive_model_probe else {}),
                 },
             },
             deadline=deadline,
@@ -315,50 +370,79 @@ def _read_rate_limits(
                     )
             return account
 
-        try:
-            account_payload = read_account(2, refresh_token=refresh)
+        def read_rate_limits(request_id: int) -> dict[str, Any]:
             rate_limits = _request_rate_limits(
                 process,
                 reader,
-                request_id=3,
+                request_id=request_id,
                 deadline=deadline,
                 stderr_reader=stderr_reader,
             )
-            rate_limits = dict(rate_limits)
-            rate_limits["account"] = account_payload
-            return _with_model_ids(
-                rate_limits,
-                _request_model_ids(
-                    process,
-                    reader,
-                    request_id=4,
-                    deadline=deadline,
-                    stderr_reader=stderr_reader,
-                ),
+            response_account_id = rate_limits.get("accountId")
+            if (
+                response_account_id is not None
+                and (expected_account_id is not None or hive_model_probe is not None)
+                and response_account_id != expected_account_id
+            ):
+                raise AppServerProtocolError(
+                    "Codex app server quota account differs from auth.json"
+                )
+            return rate_limits
+
+        def read_account_and_catalog(
+            request_id: int, *, refresh_token: bool
+        ) -> dict[str, Any]:
+            account_payload = read_account(request_id, refresh_token=refresh_token)
+            rate_limits = read_rate_limits(request_id + 1)
+            model_ids, visible_model_ids = _request_model_catalog(
+                process,
+                reader,
+                request_id=request_id + 2,
+                deadline=deadline,
+                stderr_reader=stderr_reader,
+                include_hidden=hive_model_probe is None,
             )
+            result = _with_model_ids(rate_limits, model_ids)
+            result["account"] = account_payload
+            result["_visible_model_ids"] = (
+                visible_model_ids if visible_model_ids and _ordinary_quota_available(rate_limits)
+                else ()
+            )
+            return result
+
+        try:
+            result = read_account_and_catalog(2, refresh_token=refresh)
         except AppServerAuthError:
             if refresh:
                 raise
-            account_payload = read_account(4, refresh_token=True)
-            rate_limits = _request_rate_limits(
+            result = read_account_and_catalog(4, refresh_token=True)
+        if (
+            hive_model_probe is not None
+            and hive_model_probe in result["_visible_model_ids"]
+        ):
+            if before_probe is not None:
+                before_probe()
+            observation, meter_limit_reached = _probe_hive_model(
                 process,
                 reader,
-                request_id=5,
+                stderr_reader,
+                model=hive_model_probe,
+                cwd=codex_home,
                 deadline=deadline,
-                stderr_reader=stderr_reader,
             )
-            rate_limits = dict(rate_limits)
-            rate_limits["account"] = account_payload
-            return _with_model_ids(
-                rate_limits,
-                _request_model_ids(
-                    process,
-                    reader,
-                    request_id=6,
-                    deadline=deadline,
-                    stderr_reader=stderr_reader,
-                ),
+            # A terminal turn may have consumed quota even when the probe failed.
+            post_turn = _with_model_ids(read_rate_limits(9), result["_model_ids"])
+            post_turn["account"] = result["account"]
+            if meter_limit_reached and not _ordinary_usage_denied(post_turn):
+                raise AppServerProtocolError("Codex app server quota conflicts with probe meter")
+            quota_available = _ordinary_quota_available(post_turn)
+            post_turn["_visible_model_ids"] = (
+                result["_visible_model_ids"] if quota_available else ()
             )
+            if observation is not None and quota_available:
+                post_turn["_hive_model_probe"] = observation
+            result = post_turn
+        return result
     finally:
         _stop_process(process, readers=(reader, stderr_reader))
 
@@ -393,20 +477,21 @@ def _request_rate_limits(
     return response
 
 
-def _request_model_ids(
+def _request_model_catalog(
     process: subprocess.Popen[bytes],
     reader: _LineReader,
     *,
     request_id: int,
     deadline: float,
     stderr_reader: _StderrReader,
-) -> tuple[str, ...]:
+    include_hidden: bool = True,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
     _send(
         process,
         {
             "method": "model/list",
             "id": request_id,
-            "params": {"includeHidden": True, "limit": 100},
+            "params": {"includeHidden": include_hidden, "limit": 100},
         },
         deadline=deadline,
     )
@@ -419,7 +504,7 @@ def _request_model_ids(
     data = response.get("data")
     if not isinstance(data, list) or len(data) > 100:
         raise AppServerProtocolError("app server model list is invalid")
-    model_ids: list[str] = []
+    model_ids: dict[str, bool] = {}
     for item in data:
         if not isinstance(item, dict):
             raise AppServerProtocolError("app server model entry is invalid")
@@ -435,8 +520,10 @@ def _request_model_ids(
             )
         ):
             raise AppServerProtocolError("app server model id is invalid")
-        model_ids.append(model)
-    return tuple(dict.fromkeys(model_ids))
+        hidden = item.get("hidden", include_hidden)
+        visible = hidden is False
+        model_ids[model] = model_ids.get(model, True) and visible
+    return tuple(model_ids), tuple(model for model, visible in model_ids.items() if visible)
 
 
 def _with_model_ids(
@@ -445,6 +532,171 @@ def _with_model_ids(
     result = dict(rate_limits)
     result["_model_ids"] = model_ids
     return result
+
+
+def _ordinary_quota_available(payload: dict[str, Any]) -> bool:
+    if payload.get("ordinaryUsageAllowed") is not True or _ordinary_usage_denied(payload):
+        return False
+    now = datetime.now(UTC)
+    main, _ = parse_app_server_usage_pools(payload, captured_at=now)
+    return bool(
+        main
+        and main.has_valid_usage
+        and not main.exhausted
+        and any(_windows_from_response(payload))
+        and all(window.reset_at is not None and window.reset_at > now for window in main.windows)
+    )
+
+
+def _ordinary_usage_denied(payload: dict[str, Any]) -> bool:
+    by_id = payload.get("rateLimitsByLimitId")
+    codex = by_id.get("codex") if isinstance(by_id, dict) else None
+    return payload.get("ordinaryUsageAllowed") is False or any(
+        _rate_limit_reported(snapshot) for snapshot in (payload.get("rateLimits"), codex)
+    )
+
+
+def _rate_limit_reported(snapshot: object) -> bool:
+    limit_reached = snapshot.get("rateLimitReachedType") if isinstance(snapshot, dict) else None
+    return limit_reached is not None and limit_reached is not False
+
+
+def _probe_hive_model(
+    process: subprocess.Popen[bytes],
+    reader: _LineReader,
+    stderr_reader: _StderrReader,
+    *,
+    model: str,
+    cwd: Path,
+    deadline: float,
+) -> tuple[dict[str, object] | None, bool]:
+    _send(
+        process,
+        {
+            "id": 7,
+            "method": "thread/start",
+            "params": {
+                "model": model,
+                "modelProvider": "openai",
+                "allowProviderModelFallback": False,
+                "approvalPolicy": "never",
+                "cwd": str(cwd),
+                "ephemeral": True,
+                "sandbox": "read-only",
+                "config": {
+                    "features.apps": False,
+                    "features.hooks": False,
+                    "features.plugins": False,
+                    "features.shell_tool": False,
+                    "mcp_servers": {},
+                    "web_search": "disabled",
+                },
+            },
+        },
+        deadline=deadline,
+    )
+    thread_result = _response_for(reader, 7, deadline=deadline, stderr_reader=stderr_reader)
+    thread = thread_result.get("thread")
+    thread_id = thread.get("id") if isinstance(thread, dict) else None
+    if (
+        not isinstance(thread_id, str)
+        or not thread_id
+        or thread_result.get("model") != model
+        or thread_result.get("modelProvider") != "openai"
+    ):
+        return None, False
+
+    pending: list[dict[str, Any]] = []
+    _send(
+        process,
+        {
+            "id": 8,
+            "method": "turn/start",
+            "params": {
+                "threadId": thread_id,
+                "model": model,
+                "effort": "low",
+                "input": [
+                    {
+                        "type": "text",
+                        "text": f"Reply exactly: {_HIVE_PROBE_REPLY}",
+                        "text_elements": [],
+                    }
+                ],
+            },
+        },
+        deadline=deadline,
+    )
+    result = _response_for(
+        reader, 8, deadline=deadline, stderr_reader=stderr_reader, pending=pending
+    )
+    turn = result.get("turn")
+    turn_id = turn.get("id") if isinstance(turn, dict) else None
+    if not isinstance(turn_id, str) or not turn_id:
+        raise AppServerProtocolError("Codex app server probe turn identity is missing")
+    turn_started = found_meter = found_reply = False
+    unexpected_turn_event = meter_limit_reached = False
+    for index in range(APP_SERVER_MAX_MESSAGES):
+        message = pending[index] if index < len(pending) else _read_server_message(reader, deadline)
+        method, params = message.get("method"), message.get("params")
+        if not isinstance(params, dict):
+            continue
+        if method == "account/rateLimits/updated" and turn_started:
+            limits = params.get("rateLimits")
+            if isinstance(limits, dict) and limits.get("limitId") == "codex":
+                windows = tuple(
+                    window for window in (limits.get("primary"), limits.get("secondary"))
+                    if isinstance(window, dict) and _valid_used_percent(window)
+                )
+                meter_limit_reached |= _rate_limit_reported(limits) or any(
+                    window["usedPercent"] == 100 for window in windows
+                )
+                found_meter |= bool(windows)
+        if params.get("threadId") != thread_id:
+            continue
+        if method == "turn/started":
+            item = params.get("turn")
+            turn_started |= isinstance(item, dict) and item.get("id") == turn_id
+        if method == "turn/completed":
+            item = params.get("turn")
+            if not isinstance(item, dict) or item.get("id") != turn_id:
+                continue
+            if (
+                item.get("status") != "completed"
+                or not found_reply
+                or not found_meter
+                or unexpected_turn_event
+                or meter_limit_reached
+            ):
+                return None, meter_limit_reached
+            observed = datetime.now(UTC)
+            return {
+                "catalog_observed_at": observed.isoformat().replace("+00:00", "Z"),
+                "catalog_fresh_until": (observed + MODEL_CAPABILITY_TTL)
+                .isoformat()
+                .replace("+00:00", "Z"),
+                "catalog_visible": True,
+                "meter_visible": True,
+                "model_id": model,
+                "runner_id": "codex_cli",
+                "runner_invocable": True,
+                "supported_in_api": True,
+            }, False
+        if params.get("turnId") != turn_id:
+            continue
+        if method == "model/rerouted":
+            unexpected_turn_event = True
+        if method in {"item/started", "item/completed"}:
+            item = params.get("item")
+            if not isinstance(item, dict):
+                unexpected_turn_event = True
+                continue
+            item_type = item.get("type")
+            if item_type not in {"userMessage", "agentMessage", "reasoning", "plan"}:
+                unexpected_turn_event = True
+            if method == "item/completed" and item_type == "agentMessage":
+                found_reply = item.get("text") == _HIVE_PROBE_REPLY
+    raise AppServerProtocolError("Codex app server probe turn did not complete")
 
 
 def _resolve_codex(explicit: str | None) -> str:
@@ -576,26 +828,13 @@ def _response_for(
     *,
     deadline: float,
     stderr_reader: _StderrReader,
+    pending: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     for _ in range(APP_SERVER_MAX_MESSAGES):
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise AppServerFetchError("codex app server timed out")
-        try:
-            item = reader.items.get(timeout=remaining)
-        except queue.Empty as exc:
-            raise AppServerFetchError("codex app server timed out") from exc
-        if isinstance(item, Exception):
-            if isinstance(item, EOFError):
-                raise AppServerUnavailableError("codex app server exited unexpectedly") from item
-            raise AppServerProtocolError(str(item)) from item
-        try:
-            payload = loads_strict(item.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError) as exc:
-            raise AppServerProtocolError("codex app server returned invalid JSON") from exc
-        if not isinstance(payload, dict) or not _response_id_matches(
-            payload.get("id"), request_id
-        ):
+        payload = _read_server_message(reader, deadline)
+        if not _response_id_matches(payload.get("id"), request_id):
+            if pending is not None and "method" in payload:
+                pending.append(payload)
             continue
         if "error" in payload:
             error = payload["error"]
@@ -609,6 +848,25 @@ def _response_for(
             raise AppServerProtocolError("codex app server result is not an object")
         return result
     raise AppServerProtocolError("too many codex app server messages")
+
+
+def _read_server_message(reader: _LineReader, deadline: float) -> dict[str, Any]:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise AppServerFetchError("codex app server timed out")
+    try:
+        item = reader.items.get(timeout=remaining)
+    except queue.Empty as exc:
+        raise AppServerFetchError("codex app server timed out") from exc
+    if isinstance(item, Exception):
+        if isinstance(item, EOFError):
+            raise AppServerUnavailableError("codex app server exited unexpectedly") from item
+        raise AppServerProtocolError(str(item)) from item
+    try:
+        payload = loads_strict(item.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise AppServerProtocolError("codex app server returned invalid JSON") from exc
+    return payload if isinstance(payload, dict) else {}
 
 
 def _response_id_matches(value: Any, request_id: int) -> bool:

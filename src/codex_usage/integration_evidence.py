@@ -3971,6 +3971,7 @@ def _publish_evidence_generation_locked(
     verified_active_manifest: VerifiedActiveManifest,
     source_input_contract: dict[str, object],
     source_input_revalidator: Callable[[], dict[str, object]],
+    model_capabilities: dict[str, object] | None = None,
 ) -> EvidencePointer:
     verified = _require_verified_manifest(verified_active_manifest)
     if (
@@ -4176,6 +4177,7 @@ def _publish_evidence_generation_locked(
             release_id=verified.release_id,
             usage_payload_sha256=payload_digest,
             usage_binding_sha256=usage_binding_digest,
+            model_capabilities=model_capabilities,
         )
         pool_authority_bytes = serialize_pool_authority_projection(pool_authority)
         binding = EvidenceBinding(

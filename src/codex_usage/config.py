@@ -94,6 +94,7 @@ class PoolAuthorityConfig:
     generation: int = 0
     authorities: tuple[PoolAuthorityOwner, ...] = ()
     configured: bool = False
+    profile_tables: str | None = None
 
 
 @dataclass(frozen=True)
@@ -883,6 +884,7 @@ def _account_from_data(item: object) -> Account:
 
 
 _POOL_AUTHORITY_CONFIG_FIELDS = frozenset(("authorities", "generation"))
+_POOL_AUTHORITY_PROFILE_CONFIG_FIELDS = frozenset(("profiles", "accounts", "generation"))
 _POOL_AUTHORITY_OWNER_FIELDS = frozenset(
     (
         "account_id",
@@ -897,6 +899,14 @@ _POOL_AUTHORITY_OWNER_FIELDS = frozenset(
         "long_running_leadership_eligible",
     )
 )
+_POOL_AUTHORITY_ACCOUNT_FIELDS = frozenset(("provider", "pool_id"))
+_POOL_AUTHORITY_PROFILE_FIELDS = (
+    _POOL_AUTHORITY_OWNER_FIELDS - _POOL_AUTHORITY_ACCOUNT_FIELDS - {"account_id"}
+)
+_POOL_AUTHORITY_LIST_FIELDS = {"allowed_model_families", "allowed_lifecycles"}
+_POOL_AUTHORITY_BOOL_FIELDS = {
+    "hive_available", "long_running_leadership_eligible", "persistent_leadership_eligible"
+}
 
 
 def _pool_authority_from_data(
@@ -911,22 +921,103 @@ def _pool_authority_from_data(
     if type(value) is not dict:
         raise ValueError("pool_authority must be a TOML table")
     mapping = value
-    if set(mapping) != _POOL_AUTHORITY_CONFIG_FIELDS:
-        raise ValueError("pool_authority must contain exactly generation and authorities")
+    fields = set(mapping)
+    if fields not in (_POOL_AUTHORITY_CONFIG_FIELDS, _POOL_AUTHORITY_PROFILE_CONFIG_FIELDS):
+        raise ValueError(
+            "pool_authority requires generation and authorities or profiles with accounts"
+        )
     generation = mapping["generation"]
-    authorities = mapping["authorities"]
     if type(generation) is not int or not 0 <= generation <= MAX_POOL_AUTHORITY_GENERATION:
         raise ValueError("pool_authority generation must be a bounded integer")
-    if type(authorities) is not list:
-        raise ValueError("pool_authority authorities must be a list of TOML tables")
-    parsed = tuple(_pool_authority_owner_from_data(item) for item in authorities)
+    profile_tables = None
+    if fields == _POOL_AUTHORITY_PROFILE_CONFIG_FIELDS:
+        parsed, profile_tables = _materialize_pool_profiles(
+            mapping["profiles"], mapping["accounts"]
+        )
+    else:
+        authorities = mapping["authorities"]
+        if type(authorities) is not list:
+            raise ValueError("pool_authority authorities must be a list of TOML tables")
+        parsed = tuple(_pool_authority_owner_from_data(item) for item in authorities)
     result = PoolAuthorityConfig(
         generation=generation,
         authorities=parsed,
         configured=True,
+        profile_tables=profile_tables,
     )
     _validate_pool_authority_config(result)
     return result
+
+
+def _materialize_pool_profiles(
+    profiles: object, accounts: object
+) -> tuple[tuple[PoolAuthorityOwner, ...], str]:
+    if (
+        type(profiles) is not dict
+        or type(accounts) is not dict
+        or len(profiles) > MAX_CONFIG_ACCOUNTS
+        or len(accounts) > MAX_CONFIG_ACCOUNTS
+        or any(type(key) is not str for key in (*profiles, *accounts))
+    ):
+        raise ValueError("pool authority profiles and accounts must be bounded TOML tables")
+    lines = ["[pool_authority.profiles]", ""]
+    for provider, profile in sorted(profiles.items()):
+        if type(profile) is not dict or set(profile) != _POOL_AUTHORITY_PROFILE_FIELDS:
+            raise ValueError("pool authority provider profile is incomplete")
+        _append_pool_profile_table(lines, "profiles", provider, profile)
+        _validate_pool_authority_owner(
+            _pool_authority_owner_from_data(
+                dict(profile, account_id="profile", pool_id="0", provider=provider)
+            )
+        )
+
+    lines.extend(["[pool_authority.accounts]", ""])
+    authorities = []
+    pool_ids = set()
+    for account_id, account in sorted(accounts.items()):
+        if (
+            type(account) is not dict
+            or not _POOL_AUTHORITY_ACCOUNT_FIELDS <= set(account)
+            or not set(account) <= _POOL_AUTHORITY_OWNER_FIELDS - {"account_id"}
+        ):
+            raise ValueError("pool authority account requires a provider and pool ID")
+        provider, pool_id = account["provider"], account["pool_id"]
+        if type(provider) is not str or provider not in profiles:
+            raise ValueError("pool authority account references an unknown provider profile")
+        if type(pool_id) is not str or pool_id in pool_ids:
+            raise ValueError("pool authority profile accounts need unique pool IDs")
+        _append_pool_profile_table(lines, "accounts", account_id, account)
+        authority = _pool_authority_owner_from_data(
+            {**profiles[provider], **account, "account_id": account_id}
+        )
+        _validate_pool_authority_owner(authority)
+        authorities.append(authority)
+        pool_ids.add(pool_id)
+    return tuple(authorities), "\n".join(lines)
+
+
+def _append_pool_profile_table(
+    lines: list[str], kind: str, key: str, table: dict[str, object]
+) -> None:
+    lines.append(f"[pool_authority.{kind}.{_quote(key)}]")
+    for name, value in sorted(table.items()):
+        if name in _POOL_AUTHORITY_BOOL_FIELDS and type(value) is bool:
+            rendered = "true" if value else "false"
+        elif (
+            name not in _POOL_AUTHORITY_BOOL_FIELDS | _POOL_AUTHORITY_LIST_FIELDS
+            and type(value) is str
+        ):
+            rendered = _quote(value)
+        elif (
+            name in _POOL_AUTHORITY_LIST_FIELDS
+            and type(value) is list
+            and all(type(item) is str for item in value)
+        ):
+            rendered = _quote_list(tuple(value))
+        else:
+            raise ValueError("invalid pool authority profile value")
+        lines.append(f"{name} = {rendered}")
+    lines.append("")
 
 
 def _pool_authority_owner_from_data(value: object) -> PoolAuthorityOwner:
@@ -1406,9 +1497,18 @@ def _validate_pool_authority_config(value: object) -> None:
     if type(value.authorities) is not tuple:
         raise ValueError("pool_authority authorities must be a tuple")
     if not value.configured:
-        if value.generation != 0 or value.authorities:
+        if value.generation != 0 or value.authorities or value.profile_tables is not None:
             raise ValueError("unconfigured pool_authority must be empty")
         return
+    if value.profile_tables is not None:
+        if type(value.profile_tables) is not str:
+            raise ValueError("pool authority profile tables must be TOML text")
+        table = tomllib.loads(value.profile_tables).get("pool_authority", {})
+        if type(table) is not dict or set(table) != {"profiles", "accounts"}:
+            raise ValueError("invalid pool authority profile tables")
+        authorities, tables = _materialize_pool_profiles(table["profiles"], table["accounts"])
+        if tables != value.profile_tables or authorities != value.authorities:
+            raise ValueError("pool authority profile tables do not match resolved accounts")
     for authority in value.authorities:
         _validate_pool_authority_owner(authority)
     account_ids = [authority.account_id for authority in value.authorities]
@@ -1635,7 +1735,14 @@ def _to_toml(config: AppConfig) -> str:
                 "",
             ]
         )
-        for authority in config.pool_authority.authorities:
+        if config.pool_authority.profile_tables is not None:
+            lines.extend(config.pool_authority.profile_tables.splitlines())
+        authorities = (
+            config.pool_authority.authorities
+            if config.pool_authority.profile_tables is None
+            else ()
+        )
+        for authority in authorities:
             lines.extend(
                 [
                     "[[pool_authority.authorities]]",

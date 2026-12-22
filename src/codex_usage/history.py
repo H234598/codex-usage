@@ -5,6 +5,7 @@ import math
 import os
 import sqlite3
 import stat
+from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -269,29 +270,7 @@ class HistoryStore:
             assert connection is not None
             connection.row_factory = sqlite3.Row
             try:
-                try:
-                    metadata_object = connection.execute(
-                        "SELECT type FROM sqlite_master WHERE name = 'metadata'"
-                    ).fetchone()
-                    if metadata_object is None:
-                        schema_object = connection.execute(
-                            "SELECT 1 FROM sqlite_master LIMIT 1"
-                        ).fetchone()
-                        if schema_object is not None:
-                            raise ValueError("unsupported history schema version")
-                    else:
-                        if metadata_object["type"] != "table":
-                            raise ValueError("unsupported history schema version")
-                        schema_row = connection.execute(
-                            "SELECT value FROM metadata WHERE key = 'schema_version'"
-                        ).fetchone()
-                        if (
-                            schema_row is None
-                            or schema_row["value"] != HISTORY_SCHEMA_VERSION
-                        ):
-                            raise ValueError("unsupported history schema version")
-                except sqlite3.DatabaseError as exc:
-                    raise ValueError("unsupported history schema version") from exc
+                self._verify_schema(connection, allow_empty=True)
                 connection.execute("PRAGMA foreign_keys=ON")
                 connection.execute("PRAGMA journal_mode=WAL")
                 connection.execute("PRAGMA synchronous=FULL")
@@ -326,6 +305,42 @@ class HistoryStore:
                 raise
             self._connection = connection
             return connection
+
+    @staticmethod
+    def _verify_schema(connection: sqlite3.Connection, *, allow_empty: bool) -> None:
+        try:
+            metadata = connection.execute(
+                "SELECT type FROM sqlite_master WHERE name = 'metadata'"
+            ).fetchone()
+            if metadata is None:
+                any_schema = connection.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+                if allow_empty and any_schema is None:
+                    return
+                raise ValueError("unsupported history schema version")
+            if metadata["type"] != "table":
+                raise ValueError("unsupported history schema version")
+            version = connection.execute(
+                "SELECT value FROM metadata WHERE key = 'schema_version'"
+            ).fetchone()
+            if version is None or version["value"] != HISTORY_SCHEMA_VERSION:
+                raise ValueError("unsupported history schema version")
+        except sqlite3.DatabaseError as exc:
+            raise ValueError("unsupported history schema version") from exc
+
+    @classmethod
+    @contextmanager
+    def _read_private_snapshot(cls, path: Path) -> Iterator[HistoryStore]:
+        """Query a verified, private database/WAL copy without initializing it."""
+        store = cls(path)
+        connection = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, isolation_level=None)
+        try:
+            connection.row_factory = sqlite3.Row
+            store._verify_schema(connection, allow_empty=False)
+            store._connection = connection
+            yield store
+        finally:
+            store._connection = None
+            connection.close()
 
     def _prepare_path(self) -> tuple[Path, os.stat_result | None]:
         if not isinstance(self.path, Path) or not self.path.is_absolute():

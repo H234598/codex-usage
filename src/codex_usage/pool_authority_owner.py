@@ -20,6 +20,7 @@ from .config import (
     AppConfig,
     PoolAuthorityConfig,
     PoolAuthorityOwner,
+    _pool_authority_from_data,
     _prepare_config_directory,
     _save_config_unlocked,
     _to_toml,
@@ -98,6 +99,7 @@ def save_pool_authority_owner(
     expected_generation: int,
     config_path: Path | None = None,
     state_home: Path | None = None,
+    profile_tables: str | None = None,
 ) -> PoolAuthorityOwnerSnapshot:
     """Atomically commit a complete config generation, then replace its source.
 
@@ -118,6 +120,7 @@ def save_pool_authority_owner(
         load_config(config_file),
         candidate_authorities=candidate_authorities,
         expected_generation=expected_generation,
+        profile_tables=profile_tables,
     )
     source_text = _source_text(candidate_authorities)
     _prepare_config_directory(config_file.parent)
@@ -128,6 +131,7 @@ def save_pool_authority_owner(
             previous,
             candidate_authorities=candidate_authorities,
             expected_generation=expected_generation,
+            profile_tables=profile_tables,
         )
 
         # No source path is created or touched until the entire next config
@@ -166,6 +170,48 @@ def save_pool_authority_owner(
         generation=updated.pool_authority.generation,
         account_ids=tuple(authority.account_id for authority in candidate_authorities),
         authorities=candidate_authorities,
+    )
+
+
+def save_pool_authority_profiles(
+    profiles: dict[str, object],
+    accounts: dict[str, dict[str, object]],
+    *,
+    expected_generation: int,
+    config_path: Path | None = None,
+    state_home: Path | None = None,
+) -> PoolAuthorityOwnerSnapshot:
+    if type(accounts) is not dict or any(
+        type(key) is not str or type(value) is not dict for key, value in accounts.items()
+    ):
+        raise ValueError("pool authority accounts must be a mapping of account tables")
+    config_file = _select_config_path(config_path)
+    previous = load_config(config_file).pool_authority
+    old_ids = {item.account_id: item.pool_id for item in previous.authorities}
+    assigned = {key: dict(value) for key, value in accounts.items()}
+    for key, account in assigned.items():
+        if key in old_ids:
+            account.setdefault("pool_id", old_ids[key])
+    used = {
+        account["pool_id"] for account in assigned.values() if type(account.get("pool_id")) is str
+    }
+    next_id = 1
+    for _account_id, account in sorted(assigned.items()):
+        if "pool_id" not in account:
+            while str(next_id) in used:
+                next_id += 1
+            account["pool_id"] = str(next_id)
+            used.add(str(next_id))
+    owner = _pool_authority_from_data(
+        {"generation": expected_generation, "profiles": profiles, "accounts": assigned},
+        configured=True,
+    )
+    return save_pool_authority_owner(
+        owner.authorities,
+        expected_generation=expected_generation,
+        config_path=config_file,
+        state_home=state_home,
+        profile_tables=owner.profile_tables,
     )
 
 
@@ -220,9 +266,12 @@ def _updated_config(
     *,
     candidate_authorities: tuple[PoolAuthorityOwner, ...],
     expected_generation: int,
+    profile_tables: str | None = None,
 ) -> AppConfig:
     if config.pool_authority.generation != expected_generation:
         raise ValueError("pool authority generation is stale")
+    if config.pool_authority.profile_tables is not None and profile_tables is None:
+        raise ValueError("profile-owned accounts require a profile update")
     _validate_account_inventory(config, candidate_authorities)
     next_generation = expected_generation + 1
     if next_generation > MAX_POOL_AUTHORITY_GENERATION:
@@ -231,6 +280,7 @@ def _updated_config(
         generation=next_generation,
         authorities=candidate_authorities,
         configured=True,
+        profile_tables=profile_tables,
     )
     _validate_pool_authority_config(next_owner)
     updated = replace(config, pool_authority=next_owner)
@@ -329,7 +379,10 @@ def recover_pool_authority_pending(
                 generation = marker["generation"]
                 expected_generation = marker["expected_generation"]
                 expected = PoolAuthorityConfig(
-                    generation=generation, authorities=records, configured=True
+                    generation=generation,
+                    authorities=records,
+                    configured=True,
+                    profile_tables=marker.get("profile_tables"),
                 )
                 _validate_pool_authority_config(expected)
                 if config.pool_authority == expected:
@@ -366,12 +419,19 @@ def _write_pending_publish(
             "expected_generation": expected_generation,
             "generation": authority.generation,
             "authorities": [item.to_source_record() for item in authority.authorities],
+            **(
+                {"profile_tables": authority.profile_tables}
+                if authority.profile_tables is not None
+                else {}
+            ),
         },
     )
 
 
 def _write_pending(path: Path, marker: dict[str, object]) -> None:
     text = json.dumps(marker, sort_keys=True, separators=(",", ":"), ensure_ascii=True) + "\n"
+    if len(text) > POOL_AUTHORITY_SOURCE_MAX_BYTES:
+        raise ValueError("pool authority pending exceeds the private size limit")
     _write_pending_text(
         path,
         text,
@@ -398,6 +458,11 @@ def _invalidation_marker(
         "old_authorities": [
             item.to_source_record() for item in previous.pool_authority.authorities
         ],
+        **(
+            {"old_profile_tables": previous.pool_authority.profile_tables}
+            if previous.pool_authority.profile_tables is not None
+            else {}
+        ),
         "old_config_digest": _config_digest(previous),
         "new_config_digest": _config_digest(updated),
     }
@@ -496,7 +561,9 @@ def _parse_pending(payload: str, config_path: Path) -> dict[str, object]:
         "old_config_digest",
         "new_config_digest",
     }
-    if operation == "invalidate" and set(marker) == invalidation_fields:
+    if operation == "invalidate" and set(marker) in (
+        invalidation_fields, invalidation_fields | {"old_profile_tables"}
+    ):
         old_ids, new_ids = marker["old_account_ids"], marker["new_account_ids"]
         generation, raw = marker["old_generation"], marker["old_authorities"]
         old_digest, new_digest = marker["old_config_digest"], marker["new_config_digest"]
@@ -516,11 +583,15 @@ def _parse_pending(payload: str, config_path: Path) -> dict[str, object]:
             raise ValueError("pool authority pending is invalid")
         if tuple(item.account_id for item in old_authorities) != tuple(old_ids):
             raise ValueError("pool authority pending is invalid")
+        old_authority = PoolAuthorityConfig(
+            generation, old_authorities, True, marker.get("old_profile_tables")
+        )
+        _validate_pool_authority_config(old_authority)
         return {
             "operation": operation,
             "old_account_ids": tuple(old_ids),
             "new_account_ids": tuple(new_ids),
-            "old_authority": PoolAuthorityConfig(generation, old_authorities, True),
+            "old_authority": old_authority,
             "old_config_digest": old_digest,
             "new_config_digest": new_digest,
         }
@@ -532,7 +603,7 @@ def _parse_pending(payload: str, config_path: Path) -> dict[str, object]:
         "generation",
         "authorities",
     }
-    if operation != "publish" or set(marker) != required:
+    if operation != "publish" or set(marker) not in (required, required | {"profile_tables"}):
         raise ValueError("pool authority pending is invalid")
     expected_generation = marker["expected_generation"]
     generation = marker["generation"]
@@ -549,11 +620,16 @@ def _parse_pending(payload: str, config_path: Path) -> dict[str, object]:
     ):
         raise ValueError("pool authority pending is invalid")
     authorities = _records_from_pending(raw_authorities, generation)
+    profile_tables = marker.get("profile_tables")
+    _validate_pool_authority_config(
+        PoolAuthorityConfig(generation, authorities, True, profile_tables)
+    )
     return {
         "operation": operation,
         "generation": generation,
         "expected_generation": expected_generation,
         "authorities": authorities,
+        "profile_tables": profile_tables,
     }
 
 

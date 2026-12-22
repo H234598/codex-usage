@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field, replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from enum import StrEnum
 from typing import Any, cast
 
 from .usage_resets import UsageResetState
+
+MODEL_CAPABILITY_TTL = timedelta(hours=1)
+MODEL_CAPABILITY_LIFETIMES = (timedelta(minutes=15), MODEL_CAPABILITY_TTL)
 
 _KNOWN_WINDOW_NAMES = frozenset(
     {
@@ -73,6 +76,7 @@ class AccountStatus(StrEnum):
     PARTIAL = "partial"
     ERROR = "error"
     BLOCKED = "blocked"
+    API_KEY = "api_key"
 
 
 @dataclass(frozen=True)
@@ -331,6 +335,13 @@ class AccountUsage:
     # Internal fetch generation; it prevents an in-flight pre-reconfiguration
     # result from recreating state after the account was reset.
     state_generation: int | None = field(default=None, compare=False, repr=False)
+    model_capability_observations: tuple[dict[str, object], ...] = field(
+        default_factory=tuple, repr=False
+    )
+    model_capability_catalog: tuple[str, ...] | None = field(
+        default=None, compare=False, repr=False
+    )
+    model_capability_probe: str | None = field(default=None, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         if self.main is not None:
@@ -363,6 +374,7 @@ class AccountUsage:
         terminal_status = status in {
             AccountStatus.ERROR,
             AccountStatus.LOGIN_REQUIRED,
+            AccountStatus.API_KEY,
         }
         cache_invalidated = (
             self.cache_invalidated if isinstance(self.cache_invalidated, bool) else True
@@ -394,7 +406,7 @@ class AccountUsage:
         )
         serialized_usage_resets = (
             self.usage_resets.as_dict()
-            if isinstance(self.usage_resets, UsageResetState)
+            if status != AccountStatus.API_KEY and isinstance(self.usage_resets, UsageResetState)
             else UsageResetState(None, False, False).as_dict()
         )
         return {

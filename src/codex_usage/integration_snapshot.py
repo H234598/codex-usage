@@ -20,6 +20,7 @@ from .consumption import (
 from .history import CREDIT_HISTORY_WINDOW_SECONDS, MAX_HISTORY_SAMPLES
 from .json_utils import loads_strict
 from .models import (
+    MODEL_CAPABILITY_LIFETIMES,
     AccountStatus,
     AccountUsage,
     LimitWindow,
@@ -33,7 +34,7 @@ from .source_lock import (
     capture_private_source_directory,
     capture_private_source_file,
 )
-from .state import load_current_usage
+from .state import load_current_usage, model_capability_observations_from_record
 from .usage_limits import SPARK_MODEL
 
 _ACCOUNT_ID_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
@@ -56,7 +57,7 @@ _WINDOW_NAME_SECONDS = {
     "30d": 2_592_000,
 }
 _WINDOW_SECONDS_NAME = {seconds: name for name, seconds in _WINDOW_NAME_SECONDS.items()}
-_SCHEMA_STATUSES = frozenset(("ok", "partial", "error", "login_required", "unknown"))
+_SCHEMA_STATUSES = frozenset(("ok", "partial", "error", "login_required", "unknown", "api_key"))
 _SECRET_NAMES = frozenset(
     (
         "token",
@@ -132,6 +133,7 @@ class CurrentSourceRecordBinding:
     state_generation: int
     state_generation_file: SourceFileBinding | None
     has_spark_source_evidence: bool
+    model_capability_observations: tuple[dict[str, object], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -143,6 +145,24 @@ class CurrentSourceSnapshot:
     @property
     def has_spark_source_evidence(self) -> bool:
         return any(record.has_spark_source_evidence for record in self.records)
+
+    def model_capabilities_at(self, issued: datetime) -> dict[str, object] | None:
+        entries = []
+        for record in self.records:
+            for entry in record.model_capability_observations:
+                observed = datetime.fromisoformat(
+                    _canonical_timestamp(entry.get("catalog_observed_at"))
+                )
+                fresh = datetime.fromisoformat(
+                    _canonical_timestamp(entry.get("catalog_fresh_until"))
+                )
+                if observed > issued or fresh - observed not in MODEL_CAPABILITY_LIFETIMES:
+                    raise IntegrationInvalidSource()
+                if issued < fresh:
+                    entries.append(entry)
+        if not entries:
+            return None
+        return {"capability_schema_version": 1, "entries": entries}
 
     def to_contract(self) -> dict[str, object]:
         return {
@@ -357,8 +377,7 @@ def read_current_usage_records_with_binding(current_dir: Path) -> CurrentSourceS
             raise IntegrationInvalidSource() from None
         if (
             before_file != after_file
-            or _current_payload_has_spark_source_evidence(before_payload)
-            != _current_payload_has_spark_source_evidence(after_payload)
+            or before_payload != after_payload
             or generation != repeated_generation
             or generation_file != repeated_generation_file
             or not isinstance(usage, AccountUsage)
@@ -367,6 +386,7 @@ def read_current_usage_records_with_binding(current_dir: Path) -> CurrentSourceS
             != generation
         ):
             raise IntegrationInvalidSource()
+        source_metadata = _current_payload_object(after_payload)
         records.append(usage)
         bindings.append(
             CurrentSourceRecordBinding(
@@ -375,7 +395,10 @@ def read_current_usage_records_with_binding(current_dir: Path) -> CurrentSourceS
                 state_generation=generation,
                 state_generation_file=generation_file,
                 has_spark_source_evidence=_current_payload_has_spark_source_evidence(
-                    after_payload
+                    source_metadata
+                ),
+                model_capability_observations=_current_model_observations(
+                    source_metadata, usage
                 ),
             )
         )
@@ -420,13 +443,17 @@ def _bound_state_generation(
     return value["generation"], binding
 
 
-def _current_payload_has_spark_source_evidence(payload: bytes) -> bool:
+def _current_payload_object(payload: bytes) -> dict[str, object]:
     try:
         value = loads_strict(payload.decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
         raise ValueError("current source payload is invalid") from None
     if type(value) is not dict:
         raise ValueError("current source payload is invalid")
+    return value
+
+
+def _current_payload_has_spark_source_evidence(value: dict[str, object]) -> bool:
     models = value.get("models")
     if type(models) is not dict:
         return False
@@ -434,6 +461,26 @@ def _current_payload_has_spark_source_evidence(payload: bytes) -> bool:
         type(key) is str and key.casefold() == SPARK_MODEL
         for key in models
     )
+
+
+def _current_model_observations(
+    payload: dict[str, object], usage: AccountUsage
+) -> tuple[dict[str, object], ...]:
+    if "model_capability_observations" not in payload:
+        return ()
+    if (
+        usage.backend_used != "app-server"
+        or usage.status is not AccountStatus.OK
+        or usage.stale
+        or usage.cache_invalidated
+        or usage.fallback_reason is not None
+        or _main_pool_denied(usage)
+    ):
+        return ()
+    try:
+        return model_capability_observations_from_record(payload, usage.account_id)
+    except ValueError as exc:
+        raise IntegrationInvalidSource() from exc
 
 
 def _is_transient_current_path(path: Path) -> bool:
@@ -528,11 +575,16 @@ def _pool_windows(pool: UsagePool) -> list[dict[str, object]]:
 def _status_text(status: AccountStatus) -> str:
     if not isinstance(status, AccountStatus):
         _invalid()
-    if status == AccountStatus.BLOCKED:
+    if status is AccountStatus.BLOCKED:
         return "error"
-    if status.value not in {"ok", "partial", "error", "login_required"}:
+    if status.value not in _SCHEMA_STATUSES:
         _invalid()
     return status.value
+
+
+def _main_pool_denied(usage: AccountUsage) -> bool:
+    main = usage.main
+    return isinstance(main, UsagePool) and (main.allowed is False or main.limit_reached is True)
 
 
 def _credit_projection(
@@ -685,6 +737,8 @@ def build_schema2_document(
         seen.add(usage.account_id)
         _credit_projection(usage.credits)
         status_text = _status_text(usage.status)
+        if status_text == "ok" and _main_pool_denied(usage):
+            status_text = "partial"
         capture = (
             usage.values_captured_at
             if usage.values_captured_at is not None

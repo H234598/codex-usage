@@ -235,7 +235,7 @@ def _source_lock_fd(
     create: bool,
 ) -> tuple[int, tuple[int, int, int, int, int]]:
     path = root / _SOURCE_LOCK_NAME
-    flags = os.O_RDWR
+    flags = os.O_RDWR if create else os.O_RDONLY
     for flag_name in ("O_NOFOLLOW", "O_CLOEXEC", "O_NONBLOCK"):
         flags |= getattr(os, flag_name, 0)
     try:

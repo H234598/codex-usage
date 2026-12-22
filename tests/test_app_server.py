@@ -151,9 +151,11 @@ def _fake_codex(
     account_credits: str | None = None,
     account_credits_payload: dict[str, object] | None = None,
     rate_limits_extra_payload: dict[str, object] | None = None,
+    post_turn_rate_limits_extra: dict[str, object] | None = None,
     model_id: str = "gpt-5.3-codex-spark",
     primary_used_percent: int = 17,
     primary_resets_at: int = 1_780_000_000,
+    hive_probe_result: str | None = None,
 ) -> str:
     reject_initial = str(reject_initial_account_read)
     plan_field = f", 'planType': {account_plan_type!r}" if account_plan_type else ""
@@ -169,6 +171,7 @@ def _fake_codex(
     rate_limits_extra = rate_limits_extra_payload or {}
     source = f"""#!/usr/bin/env python3
 import json
+import select
 import sys
 from pathlib import Path
 
@@ -214,6 +217,7 @@ for line in sys.stdin:
                     }},
                 }},
                 **{rate_limits_extra!r},
+                **({post_turn_rate_limits_extra or {}!r} if message["id"] == 9 else {{}}),
             }},
         }}
         print(json.dumps(response), flush=True)
@@ -225,6 +229,34 @@ for line in sys.stdin:
                 "model": {model_id!r},
             }}]}},
         }}), flush=True)
+    elif method == "thread/start" and {hive_probe_result!r} is not None:
+        print(json.dumps({{"id": message["id"], "result": {{
+            "thread": {{"id": "test-thread"}}, "model": {model_id!r}, "modelProvider": "openai",
+        }}}}), flush=True)
+    elif method == "turn/start" and {hive_probe_result!r} is not None:
+        def emit(method, **params):
+            print(json.dumps({{"method": method, "params": params}}), flush=True)
+
+        print(json.dumps({{"id": message["id"], "result": {{
+            "turn": {{"id": "test-turn"}},
+        }}}}), flush=True)
+        emit("turn/started", threadId="test-thread", turn={{"id": "test-turn"}})
+        if {hive_probe_result!r} != "no-meter":
+            emit("account/rateLimits/updated", rateLimits={{
+                "limitId": "codex", "primary": {{
+                    "usedPercent": 100 if {hive_probe_result!r}.startswith("meter-limit") else 17,
+                }},
+            }})
+        if {hive_probe_result!r} == "rerouted":
+            emit("model/rerouted", threadId="test-thread", turnId="test-turn")
+        if {hive_probe_result!r} in ("rerouted", "meter-limit"):
+            assert not select.select([sys.stdin], [], [], 0.15)[0], (
+                "quota read before terminal event"
+            )
+        emit("item/completed", threadId="test-thread", turnId="test-turn",
+             item={{"type": "agentMessage", "text": "OK"}})
+        emit("turn/completed", threadId="test-thread",
+             turn={{"id": "test-turn", "status": "completed"}})
 """
     path.write_text(source, encoding="utf-8")
     path.chmod(0o700)
@@ -457,6 +489,128 @@ def test_app_server_fetch_uses_only_account_methods(tmp_path):
         "model/list",
     ]
     assert not any(method.startswith(("thread/", "turn/")) for method in methods)
+
+
+@pytest.mark.parametrize("model", ("gpt-6-luna", "gpt-6.2-sol", "gpt-6.12-sol"))
+@pytest.mark.parametrize(
+    "outcome",
+    (
+        "success", "no-meter", "rerouted", "exhausted", "top-blocked",
+        "nested-blocked", "conflicting-blocked", "meter-limit", "post-limit",
+        "meter-limit-unknown", "meter-limit-confirmed", "pre-account-mismatch",
+        "post-account-mismatch", "not-visible",
+    ),
+)
+def test_hive_model_evidence_requires_a_metered_turn_without_rerouting(tmp_path, outcome, model):
+    from hashlib import sha256
+
+    now = datetime.now(UTC)
+    auth_file = tmp_path / "auth.json"
+    _auth(auth_file, now + timedelta(hours=1))
+    reset = int((now + timedelta(hours=1)).timestamp())
+    requests = tmp_path / "requests.json"
+    rate_limits = {
+        "accountId": "account-test",
+        "ordinaryUsageAllowed": True,
+        "rateLimits": {
+            "secondary": {
+                "usedPercent": 100 if outcome == "exhausted" else 42,
+                "windowDurationMins": 10080,
+                "resetsAt": reset,
+            },
+        },
+    }
+    if outcome in {"top-blocked", "conflicting-blocked"}:
+        rate_limits["rateLimits"]["rateLimitReachedType"] = "rate_limit_reached"
+    if outcome in {"nested-blocked", "conflicting-blocked"}:
+        rate_limits["rateLimitsByLimitId"] = {
+            "codex": {"rateLimitReachedType": outcome == "nested-blocked"},
+        }
+    if outcome == "pre-account-mismatch":
+        rate_limits["accountId"] = "other-account"
+    post_turn_rate_limits = (
+        {"accountId": "other-account"} if outcome == "post-account-mismatch" else {}
+    )
+    if outcome == "meter-limit-unknown":
+        post_turn_rate_limits["ordinaryUsageAllowed"] = None
+    if outcome == "meter-limit-confirmed":
+        post_turn_rate_limits["ordinaryUsageAllowed"] = False
+    if outcome == "post-limit":
+        post_turn_rate_limits["rateLimits"] = {
+            "secondary": {"usedPercent": 100, "windowDurationMins": 10080, "resetsAt": reset},
+        }
+    command = _fake_codex(
+        tmp_path / "codex",
+        requests,
+        rate_limits_extra_payload=rate_limits,
+        post_turn_rate_limits_extra=post_turn_rate_limits,
+        model_id="gpt-6-sol" if outcome == "not-visible" else model,
+        hive_probe_result=outcome,
+    )
+    account = Account(
+        id="GPT1" if model == "gpt-6.12-sol" else "alpha",
+        label="Alpha",
+        profile_dir=str(tmp_path / "profile"),
+        auth_json_path=str(auth_file),
+        backend="app-server",
+    )
+    usage = fetch_account_usage_app_server(
+        account,
+        codex_command=command,
+        hive_model_probe=model,
+        hive_probe_account_sha256=(
+            sha256(b"account-test").hexdigest() if account.id == "GPT1" else None
+        ),
+    )
+    sent = json.loads(requests.read_text())
+    if outcome in {"pre-account-mismatch", "post-account-mismatch"}:
+        assert usage.status is AccountStatus.ERROR
+        assert usage.error == "Codex app server quota account differs from auth.json"
+        assert usage.cache_invalidated
+        assert not usage.model_capability_observations
+        assert any(item["method"] == "turn/start" for item in sent) == (
+            outcome == "post-account-mismatch"
+        )
+        return
+    if outcome in {"meter-limit", "meter-limit-unknown"}:
+        assert usage.status is AccountStatus.ERROR
+        assert usage.error == "Codex app server quota conflicts with probe meter"
+        assert usage.cache_invalidated
+        assert not usage.model_capability_observations
+        assert sent[-1]["method"] == "account/rateLimits/read"
+        return
+    assert usage.status is AccountStatus.OK
+    if outcome == "not-visible":
+        assert sent[-1]["method"] == "model/list"
+        assert not usage.model_capability_observations
+        return
+    if outcome in {"exhausted", "top-blocked", "nested-blocked", "conflicting-blocked"}:
+        assert sent[-1]["method"] == "model/list"
+        assert not usage.model_capability_observations
+        if outcome != "exhausted":
+            assert usage.main is not None and usage.main.allowed is False
+        return
+    thread, turn, post_read = sent[-3:]
+    assert post_read["method"] == "account/rateLimits/read"
+    assert thread["params"]["ephemeral"] is True
+    assert thread["params"]["allowProviderModelFallback"] is False
+    assert turn["params"]["effort"] == "low"
+    assert turn["params"]["input"][0]["text"] == "Reply exactly: OK"
+    if outcome == "success":
+        (observation,) = usage.model_capability_observations
+        assert observation["account_id"] == account.id
+        assert observation["model_id"] == model
+        assert observation["meter_visible"] is True
+        assert observation["runner_invocable"] is True
+        fresh_until = datetime.fromisoformat(observation["catalog_fresh_until"])
+        observed_at = datetime.fromisoformat(observation["catalog_observed_at"])
+        assert fresh_until - observed_at == timedelta(hours=1)
+    else:
+        assert usage.model_capability_observations == ()
+    if outcome == "meter-limit-confirmed":
+        assert usage.main is not None and usage.main.allowed is False
+    if outcome == "post-limit":
+        assert usage.weekly is not None and usage.weekly.remaining_percent == 0
 
 
 def test_app_server_preserves_absolute_account_credits(tmp_path):
@@ -761,6 +915,39 @@ def test_app_server_does_not_retry_refresh_auth_error(tmp_path):
 
     assert usage.status == AccountStatus.LOGIN_REQUIRED
     assert usage.error == "unauthorized"
+
+
+def test_app_server_guards_approved_hive_account_before_the_model_turn(
+    tmp_path, monkeypatch
+):
+    from hashlib import sha256
+
+    auth_home = tmp_path / "codex-home"
+    auth_home.mkdir()
+    auth_path = auth_home / "auth.json"
+    expiry = datetime.now(UTC) + timedelta(hours=1)
+    _auth(auth_path, expiry, account_id="old-account")
+    account = Account(
+        id="GPT1", label="GPT1", profile_dir=str(tmp_path / "profile"),
+        auth_json_path=str(auth_path), backend="app-server",
+    )
+    guard_reached = []
+
+    def mutate_auth(*_args, before_probe, **_kwargs):
+        _auth(auth_path, expiry, account_id="new-account")
+        guard_reached.append(True)
+        before_probe()
+        pytest.fail("the model turn accepted a different backend account")
+
+    monkeypatch.setattr("codex_usage.app_server._read_rate_limits", mutate_auth)
+    usage = fetch_account_usage_app_server(
+        account,
+        hive_model_probe="gpt-6.2-sol",
+        hive_probe_account_sha256=sha256(b"old-account").hexdigest(),
+    )
+
+    assert guard_reached == [True]
+    assert usage.status == AccountStatus.LOGIN_REQUIRED
 
 
 def test_app_server_rejects_auth_identity_changed_during_rate_limit_read(
@@ -1442,15 +1629,16 @@ def test_app_server_model_request_deduplicates_ids_and_uses_model_field(monkeypa
         "_response_for",
         lambda *_args, **_kwargs: {
             "data": [
-                {"id": "fallback", "model": "gpt-a"},
-                {"id": "gpt-b"},
-                {"id": "duplicate", "model": "gpt-a"},
+                {"id": "fallback", "model": "gpt-a", "hidden": False},
+                {"id": "gpt-b", "hidden": False},
+                {"id": "duplicate", "model": "gpt-a", "hidden": True},
+                {"id": "gpt-unknown"},
             ],
         },
     )
     process = object()
 
-    result = app_server_module._request_model_ids(
+    result = app_server_module._request_model_catalog(
         process,
         object(),
         request_id=4,
@@ -1458,7 +1646,7 @@ def test_app_server_model_request_deduplicates_ids_and_uses_model_field(monkeypa
         stderr_reader=object(),
     )
 
-    assert result == ("gpt-a", "gpt-b")
+    assert result == (("gpt-a", "gpt-b", "gpt-unknown"), ("gpt-b",))
     assert sent == [
         (
             process,
@@ -1485,7 +1673,7 @@ def test_app_server_model_request_rejects_invalid_entries(monkeypatch):
     )
 
     with pytest.raises(AppServerProtocolError, match="model id is invalid"):
-        app_server_module._request_model_ids(
+        app_server_module._request_model_catalog(
             object(),
             object(),
             request_id=4,
@@ -1505,7 +1693,7 @@ def test_app_server_model_request_rejects_invalid_data_shapes(monkeypatch, data)
 
     message = "model list is invalid" if isinstance(data, dict) else "model entry is invalid"
     with pytest.raises(AppServerProtocolError, match=message):
-        app_server_module._request_model_ids(
+        app_server_module._request_model_catalog(
             object(),
             object(),
             request_id=4,
