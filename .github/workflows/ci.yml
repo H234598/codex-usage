@@ -34,5 +34,21 @@ jobs:
         run: node --check files/codex-usage@H234598/applet.js
       - name: Applet runtime harness
         run: node --test tests/applet_runtime.test.js
+      - name: Hive Publisher start contract
+        id: hive_publisher
+        run: |
+          if ! command -v bwrap >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends bubblewrap
+          fi
+          python -m pip install 'setuptools>=77'
+          umask 077
+          python -m pytest -q \
+            tests/test_hive_start_evidence.py \
+            tests/test_integration_pool_authority.py \
+            tests/test_app_server.py::test_hive_model_evidence_requires_a_metered_turn_without_rerouting \
+            tests/test_app_server.py::test_app_server_guards_approved_hive_account_before_the_model_turn \
+            tests/test_integration_entrypoint.py::test_real_entrypoint_publishes_mixed_accounts_without_authorizing_api_quota
       - name: Test
+        if: ${{ !cancelled() && (steps.hive_publisher.outcome == 'success' || steps.hive_publisher.outcome == 'failure') }}
         run: python -m pytest
