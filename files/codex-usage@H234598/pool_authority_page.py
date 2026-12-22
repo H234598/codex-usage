@@ -118,16 +118,17 @@ def _canonical_authority(value: object) -> dict[str, object]:
     }
 
 
-def _snapshot_parts(snapshot: object) -> tuple[int, object, object]:
+def _snapshot_parts(snapshot: object) -> tuple[int, object, object, bool]:
     try:
         generation = snapshot.generation  # type: ignore[attr-defined]
         account_ids = snapshot.account_ids  # type: ignore[attr-defined]
         authorities = snapshot.authorities  # type: ignore[attr-defined]
     except (AttributeError, TypeError):
         raise ValueError("invalid pool authority snapshot") from None
-    if type(generation) is not int or generation < 0:
+    profile_owned = getattr(snapshot, "profile_owned", False)
+    if type(generation) is not int or generation < 0 or type(profile_owned) is not bool:
         raise ValueError("invalid pool authority snapshot")
-    return generation, account_ids, authorities
+    return generation, account_ids, authorities, profile_owned
 
 
 def _configured_config_path(settings: object) -> Path | None:
@@ -145,7 +146,7 @@ def _configured_config_path(settings: object) -> Path | None:
 class PoolAuthorityOwnerModel:
     """Strict, redaction-free UI state for the ten public owner fields only."""
 
-    __slots__ = ("_account_ids", "_authorities", "generation")
+    __slots__ = ("_account_ids", "_authorities", "generation", "profile_owned")
 
     editable_fields = _EDITABLE_FIELDS
 
@@ -153,6 +154,7 @@ class PoolAuthorityOwnerModel:
         self._account_ids: tuple[str, ...] = ()
         self._authorities: tuple[dict[str, object], ...] = ()
         self.generation: int | None = None
+        self.profile_owned = False
 
     @property
     def account_ids(self) -> tuple[str, ...]:
@@ -170,7 +172,7 @@ class PoolAuthorityOwnerModel:
 
     def render(self, snapshot: object) -> None:
         try:
-            generation, raw_account_ids, raw_authorities = _snapshot_parts(snapshot)
+            generation, raw_account_ids, raw_authorities, profile_owned = _snapshot_parts(snapshot)
             if type(raw_account_ids) not in (list, tuple):
                 raise ValueError("invalid pool authority inventory")
             inventory = tuple(_text(item, _ACCOUNT_ID_RE) for item in raw_account_ids)
@@ -192,8 +194,11 @@ class PoolAuthorityOwnerModel:
         self._account_ids = inventory
         self._authorities = authorities
         self.generation = generation
+        self.profile_owned = profile_owned
 
     def replace_editable(self, account_id: object, values: object) -> None:
+        if self.profile_owned:
+            raise ValueError("profile-owned accounts require a profile update")
         if type(values) is not dict or set(values) != set(self.editable_fields):
             _invalid_authority()
         target_id = _text(account_id, _ACCOUNT_ID_RE)
@@ -216,6 +221,8 @@ class PoolAuthorityOwnerModel:
         )
 
     def draft(self) -> list[dict[str, object]]:
+        if self.profile_owned:
+            raise ValueError("profile-owned accounts require a profile update")
         if self.generation is None:
             raise ValueError("pool authority inventory unavailable")
         if not self.is_complete:
@@ -226,6 +233,7 @@ class PoolAuthorityOwnerModel:
         self._account_ids = ()
         self._authorities = ()
         self.generation = None
+        self.profile_owned = False
 
     @staticmethod
     def _copy_authority(authority: Mapping[str, object]) -> dict[str, object]:
@@ -373,20 +381,26 @@ class PoolAuthorityOwnerPage(SettingsWidget):
             if not self._controller.receive_load(epoch, snapshot):
                 return
             self._render()
-            if self._controller.model.is_complete:
+            if self._controller.model.profile_owned:
+                self._status.set_text(
+                    "Profilgebundene Werte. Änderungen erfolgen in der Profilkonfiguration."
+                )
+            elif self._controller.model.is_complete:
                 self._status.set_text("Aktuell · vollständige Account-Parität erforderlich")
             else:
                 self._status.set_text(
                     "Unvollständig · Werte für jedes Konto explizit eingeben; "
                     "Speichern bleibt fail-closed"
                 )
-            self._save_button.set_sensitive(True)
+            self._save_button.set_sensitive(not self._controller.model.profile_owned)
         except (RuntimeError, TypeError, ValueError):
             self._clear_body()
             self._save_button.set_sensitive(False)
             self._status.set_text("Ungültige oder unvollständige Authority · Speichern gesperrt")
 
     def _save(self, *_args) -> None:
+        if self._controller.model.profile_owned:
+            return
         try:
             for account_id in self._controller.model.account_ids:
                 self._controller.model.replace_editable(account_id, self._values(account_id))
@@ -449,6 +463,7 @@ class PoolAuthorityOwnerPage(SettingsWidget):
                             else cast(str, value)
                         )
                 grid.attach(widget, 1, row, 1, 1)
+                widget.set_sensitive(not self._controller.model.profile_owned)
                 fields[field] = widget
                 row += 1
             frame.add(grid)

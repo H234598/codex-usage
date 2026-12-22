@@ -1848,7 +1848,7 @@ def test_real_entrypoint_rejects_raw_current_disk_drift_before_pointer(
     observation = {
         "account_id": "alpha",
         "catalog_observed_at": "2026-08-15T10:00:00Z",
-        "catalog_fresh_until": "2026-08-15T10:15:00Z",
+        "catalog_fresh_until": "2026-08-15T11:00:00Z",
         "catalog_visible": True,
         "meter_visible": True,
         "model_id": "gpt-6-sol",
@@ -1862,7 +1862,10 @@ def test_real_entrypoint_rejects_raw_current_disk_drift_before_pointer(
         captured_at=NOW,
         backend_configured="app-server",
         backend_used="app-server",
-        weekly=LimitWindow(name="weekly", percent=75.0, duration_seconds=604_800),
+        weekly=LimitWindow(
+            name="weekly", percent=75.0, duration_seconds=604_800,
+            reset_at=NOW + timedelta(days=1),
+        ),
         model_capability_observations=(observation,),
     )
     current_file = save_current_usage(original, current_dir)

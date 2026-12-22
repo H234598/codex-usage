@@ -56,6 +56,7 @@ class PoolAuthorityOwnerSnapshot:
     generation: int
     account_ids: tuple[str, ...]
     authorities: tuple[PoolAuthorityOwner, ...]
+    profile_owned: bool = False
 
 
 def default_pool_authority_state_home() -> Path:
@@ -90,6 +91,7 @@ def load_pool_authority_owner(
         generation=owner.generation,
         account_ids=tuple(sorted(account.id for account in config.accounts)),
         authorities=owner.authorities,
+        profile_owned=owner.profile_tables is not None,
     )
 
 
@@ -170,6 +172,7 @@ def save_pool_authority_owner(
         generation=updated.pool_authority.generation,
         account_ids=tuple(authority.account_id for authority in candidate_authorities),
         authorities=candidate_authorities,
+        profile_owned=updated.pool_authority.profile_tables is not None,
     )
 
 

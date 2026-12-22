@@ -47,6 +47,7 @@ class _Snapshot:
         authorities: list[dict[str, object]],
         *,
         account_ids: tuple[str, ...] | None = None,
+        profile_owned: bool = False,
     ) -> None:
         self.generation = generation
         self.account_ids = (
@@ -60,6 +61,7 @@ class _Snapshot:
             )
         )
         self.authorities = authorities
+        self.profile_owned = profile_owned
 
 
 def test_owner_ui_model_round_trips_every_explicit_authority_field() -> None:
@@ -86,6 +88,29 @@ def test_owner_ui_exposes_empty_canonical_inventory_without_inventing_values() -
     assert model.authorities == ()
     with pytest.raises(ValueError, match="incomplete"):
         model.draft()
+
+
+def test_owner_ui_displays_profile_owned_fields_without_allowing_a_direct_save() -> None:
+    module = _module()
+
+    class Actions:
+        def load(self):
+            return _Snapshot(7, [_authority()], profile_owned=True)
+
+        def save(self, *args, **kwargs):
+            pytest.fail("profile-owned authority reached direct save")
+
+    page = module.PoolAuthorityOwnerPage(None, None, None)
+    page._actions = Actions()
+    page._refresh()
+
+    assert page._controller.model.authorities == (_authority(),)
+    assert "Profilkonfiguration" in page._status.get_text()
+    assert not page._save_button.get_sensitive()
+    assert not page._entries["synthetic-account"]["pool_id"].get_sensitive()
+    with pytest.raises(ValueError, match="require a profile update"):
+        page._controller.begin_save()
+    page._save()
 
 
 def test_owner_ui_renders_empty_inputs_for_each_config_inventory_account() -> None:

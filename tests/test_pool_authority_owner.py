@@ -145,6 +145,7 @@ def test_owner_publishes_profiles_and_keeps_the_first_allocated_pool_ids(tmp_pat
         {"synthetic": fields}, rows,
         expected_generation=0, config_path=config_path, state_home=state_home,
     )
+    assert initial.profile_owned is True
     assert tuple(item.pool_id for item in initial.authorities) == ("2", "1")
     updated = save_pool_authority_profiles(
         {"synthetic": {**fields, "hive_available": False}},
