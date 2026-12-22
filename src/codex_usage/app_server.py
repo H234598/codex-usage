@@ -651,6 +651,15 @@ def _probe_meter_status(limits: object) -> tuple[bool, bool]:
     return bool(windows), reached
 
 
+def _probe_item_status(method: str, item: object) -> tuple[bool, bool | None]:
+    if not isinstance(item, dict):
+        return True, None
+    item_type = item.get("type")
+    if method == "item/completed" and item_type == "agentMessage":
+        return False, item.get("text") == _HIVE_PROBE_REPLY
+    return item_type not in {"userMessage", "agentMessage", "reasoning", "plan"}, None
+
+
 def _read_hive_probe_observation(
     reader: _LineReader,
     pending: list[dict[str, Any]],
@@ -703,18 +712,12 @@ def _read_hive_probe_observation(
             }, False
         if params.get("turnId") != turn_id:
             continue
-        if method == "model/rerouted":
-            unexpected_turn_event = True
+        unexpected_turn_event |= method == "model/rerouted"
         if method in {"item/started", "item/completed"}:
-            item = params.get("item")
-            if not isinstance(item, dict):
-                unexpected_turn_event = True
-                continue
-            item_type = item.get("type")
-            if item_type not in {"userMessage", "agentMessage", "reasoning", "plan"}:
-                unexpected_turn_event = True
-            if method == "item/completed" and item_type == "agentMessage":
-                found_reply = item.get("text") == _HIVE_PROBE_REPLY
+            unexpected_item, reply_matches = _probe_item_status(method, params.get("item"))
+            unexpected_turn_event |= unexpected_item
+            if reply_matches is not None:
+                found_reply = reply_matches
     raise AppServerProtocolError("Codex app server probe turn did not complete")
 
 
