@@ -99,19 +99,13 @@ def _matches_backend_account(usage: AccountUsage, approved_sha256: str | None) -
     )
 
 
-def prepare_hive_start_evidence(
-    config: AppConfig,
+def _validate_start_request(
     request_id: str,
-    *,
-    model_id: str | None = None,
-    backend_account_sha256: str | None = None,
-    verify_only: bool = False,
-) -> str:
-    """Verify a saved proof or claim at most one probe for a start request."""
+    model_id: str,
+    backend_account_sha256: str | None,
+) -> None:
     if type(request_id) is not str or not _REQUEST_ID.fullmatch(request_id):
         raise ValueError("Ungültige Hive-Startanforderung.")
-    if model_id is None:
-        model_id = _LEGACY_MODEL
     if model_id not in HIVE_SOL_PROBE_MODELS and not is_bound_hive_sol_probe(
         model_id, _ACCOUNT, backend_account_sha256,
     ):
@@ -121,6 +115,20 @@ def prepare_hive_start_evidence(
         or re.fullmatch(r"[a-f0-9]{64}", backend_account_sha256) is None
     ):
         raise ValueError("Ungültige Kontobindung für den Hive-Start.")
+
+
+def prepare_hive_start_evidence(
+    config: AppConfig,
+    request_id: str,
+    *,
+    model_id: str | None = None,
+    backend_account_sha256: str | None = None,
+    verify_only: bool = False,
+) -> str:
+    """Verify a saved proof or claim at most one probe for a start request."""
+    if model_id is None:
+        model_id = _LEGACY_MODEL
+    _validate_start_request(request_id, model_id, backend_account_sha256)
     account = resolve_account(config, _ACCOUNT)
     access = (
         source_lock(default_state_dir(), create_lock=False)

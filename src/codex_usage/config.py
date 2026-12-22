@@ -1501,14 +1501,7 @@ def _validate_pool_authority_config(value: object) -> None:
             raise ValueError("unconfigured pool_authority must be empty")
         return
     if value.profile_tables is not None:
-        if type(value.profile_tables) is not str:
-            raise ValueError("pool authority profile tables must be TOML text")
-        table = tomllib.loads(value.profile_tables).get("pool_authority", {})
-        if type(table) is not dict or set(table) != {"profiles", "accounts"}:
-            raise ValueError("invalid pool authority profile tables")
-        authorities, tables = _materialize_pool_profiles(table["profiles"], table["accounts"])
-        if tables != value.profile_tables or authorities != value.authorities:
-            raise ValueError("pool authority profile tables do not match resolved accounts")
+        _validate_pool_profile_tables(value.profile_tables, value.authorities)
     for authority in value.authorities:
         _validate_pool_authority_owner(authority)
     account_ids = [authority.account_id for authority in value.authorities]
@@ -1520,6 +1513,19 @@ def _validate_pool_authority_config(value: object) -> None:
         [authority.to_source_record() for authority in value.authorities],
         label="pool_authority contains invalid owner values",
     )
+
+
+def _validate_pool_profile_tables(
+    text: str, expected_authorities: tuple[PoolAuthorityOwner, ...]
+) -> None:
+    if type(text) is not str:
+        raise ValueError("pool authority profile tables must be TOML text")
+    table = tomllib.loads(text).get("pool_authority", {})
+    if type(table) is not dict or set(table) != {"profiles", "accounts"}:
+        raise ValueError("invalid pool authority profile tables")
+    authorities, canonical = _materialize_pool_profiles(table["profiles"], table["accounts"])
+    if canonical != text or authorities != expected_authorities:
+        raise ValueError("pool authority profile tables do not match resolved accounts")
 
 
 def _validate_pool_authority_owner(value: object) -> None:

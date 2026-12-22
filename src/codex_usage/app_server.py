@@ -340,35 +340,9 @@ def _read_rate_limits(
                 deadline=deadline,
                 stderr_reader=stderr_reader,
             )
-            account = account_result.get("account")
-            if not isinstance(account, dict) or account.get("type") != "chatgpt":
-                raise AppServerAuthError("Codex app server requires ChatGPT login")
-            server_plan_type = account.get("planType")
-            if expected_plan_type and server_plan_type is not None:
-                if (
-                    not isinstance(server_plan_type, str)
-                    or not server_plan_type
-                    or len(server_plan_type) > 64
-                    or any(
-                        char.isspace() or ord(char) < 0x20 or ord(char) == 0x7F
-                        for char in server_plan_type
-                    )
-                    or _normalized_plan_type(server_plan_type)
-                    != _normalized_plan_type(expected_plan_type)
-                ):
-                    raise AppServerAuthError(
-                        "Codex app server plan type differs from auth.json"
-                    )
-            server_email = account.get("email")
-            if expected_email and server_email is not None:
-                if (
-                    not isinstance(server_email, str)
-                    or server_email.casefold() != expected_email.casefold()
-                ):
-                    raise AppServerAuthError(
-                        "Codex app server email differs from auth.json"
-                    )
-            return account
+            return _validate_server_account(
+                account_result.get("account"), expected_plan_type, expected_email
+            )
 
         def read_rate_limits(request_id: int) -> dict[str, Any]:
             rate_limits = _request_rate_limits(
@@ -445,6 +419,31 @@ def _read_rate_limits(
         return result
     finally:
         _stop_process(process, readers=(reader, stderr_reader))
+
+
+def _validate_server_account(
+    account: object, expected_plan_type: str | None, expected_email: str | None
+) -> dict[str, Any]:
+    if not isinstance(account, dict) or account.get("type") != "chatgpt":
+        raise AppServerAuthError("Codex app server requires ChatGPT login")
+    server_plan_type = account.get("planType")
+    if expected_plan_type and server_plan_type is not None and (
+        not isinstance(server_plan_type, str)
+        or not server_plan_type
+        or len(server_plan_type) > 64
+        or any(
+            char.isspace() or ord(char) < 0x20 or ord(char) == 0x7F
+            for char in server_plan_type
+        )
+        or _normalized_plan_type(server_plan_type) != _normalized_plan_type(expected_plan_type)
+    ):
+        raise AppServerAuthError("Codex app server plan type differs from auth.json")
+    server_email = account.get("email")
+    if expected_email and server_email is not None and (
+        not isinstance(server_email, str) or server_email.casefold() != expected_email.casefold()
+    ):
+        raise AppServerAuthError("Codex app server email differs from auth.json")
+    return account
 
 
 def _auth_email_changed(before: str | None, after: str | None) -> bool:
@@ -634,6 +633,33 @@ def _probe_hive_model(
     turn_id = turn.get("id") if isinstance(turn, dict) else None
     if not isinstance(turn_id, str) or not turn_id:
         raise AppServerProtocolError("Codex app server probe turn identity is missing")
+    return _read_hive_probe_observation(
+        reader, pending, model=model, thread_id=thread_id, turn_id=turn_id, deadline=deadline
+    )
+
+
+def _probe_meter_status(limits: object) -> tuple[bool, bool]:
+    if not isinstance(limits, dict) or limits.get("limitId") != "codex":
+        return False, False
+    windows = tuple(
+        window for window in (limits.get("primary"), limits.get("secondary"))
+        if isinstance(window, dict) and _valid_used_percent(window)
+    )
+    reached = _rate_limit_reported(limits) or any(
+        window["usedPercent"] == 100 for window in windows
+    )
+    return bool(windows), reached
+
+
+def _read_hive_probe_observation(
+    reader: _LineReader,
+    pending: list[dict[str, Any]],
+    *,
+    model: str,
+    thread_id: str,
+    turn_id: str,
+    deadline: float,
+) -> tuple[dict[str, object] | None, bool]:
     turn_started = found_meter = found_reply = False
     unexpected_turn_event = meter_limit_reached = False
     for index in range(APP_SERVER_MAX_MESSAGES):
@@ -642,16 +668,9 @@ def _probe_hive_model(
         if not isinstance(params, dict):
             continue
         if method == "account/rateLimits/updated" and turn_started:
-            limits = params.get("rateLimits")
-            if isinstance(limits, dict) and limits.get("limitId") == "codex":
-                windows = tuple(
-                    window for window in (limits.get("primary"), limits.get("secondary"))
-                    if isinstance(window, dict) and _valid_used_percent(window)
-                )
-                meter_limit_reached |= _rate_limit_reported(limits) or any(
-                    window["usedPercent"] == 100 for window in windows
-                )
-                found_meter |= bool(windows)
+            has_meter, reached = _probe_meter_status(params.get("rateLimits"))
+            found_meter |= has_meter
+            meter_limit_reached |= reached
         if params.get("threadId") != thread_id:
             continue
         if method == "turn/started":
