@@ -46,7 +46,10 @@ jobs:
           install -d -m 0700 "$HOME/.local" "$HOME/.local/state" \
             "$HOME/.local/state/codex-usage" "$HOME/.local/state/codex-usage/locks"
           chmod 0700 "$HOME"
-          python -m pytest -q \
+          publisher_python_dir="$RUNNER_TEMP/hive-publisher-python"
+          python -m venv --copies --system-site-packages "$publisher_python_dir"
+          chmod go-w "$publisher_python_dir/bin/python"
+          "$publisher_python_dir/bin/python" -m pytest -q \
             tests/test_hive_start_evidence.py \
             tests/test_integration_pool_authority.py \
             tests/test_app_server.py::test_hive_model_evidence_requires_a_metered_turn_without_rerouting \
